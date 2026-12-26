@@ -1,0 +1,322 @@
+diff --git a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+index 9ed37e6..03ee3a8 100644
+--- a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
++++ b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+@@ -14,6 +14,10 @@ struct sched_ctx {
+ 
+    /* Live set */
+    BITSET_WORD *live;
++
++   /* All nodes, in their first order */
++   struct sched_node **nodes;
++   unsigned nr;
+ };
+ 
+ struct sched_node {
+@@ -21,6 +25,7 @@ struct sched_node {
+ 
+    /* Instruction this node represents */
+    bi_instr *instr;
++   unsigned index;
+ };
+ 
+ static void
+@@ -31,7 +36,7 @@ add_dep(struct sched_node *a, struct sched_node *b)
+ }
+ 
+ static struct dag *
+-create_dag(bi_context *ctx, bi_block *block, void *memctx)
++create_dag(bi_context *ctx, bi_block *block, void *memctx, struct sched_ctx *s)
+ {
+    struct dag *dag = dag_create(ctx);
+ 
+@@ -55,6 +60,8 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+ 
+       struct sched_node *node = rzalloc(memctx, struct sched_node);
+       node->instr = I;
++      node->index = s->nr;
++      s->nodes[s->nr++] = node;
+       dag_init_node(dag, &node->dag);
+ 
+       /* Reads depend on writes, no other hazards in SSA */
+@@ -202,37 +209,90 @@ calculate_pressure_delta(bi_instr *I, BITSET_WORD *live)
+ }
+ 
+ /*
+- * Choose the next instruction, bottom-up. For now we use a simple greedy
+- * heuristic: choose the instruction that has the best effect on liveness.
++ * One greedy pass gives one order, and which of several equally good
++ * instructions comes first decides much of the rest. Above half the register
++ * file a shader runs with half the threads, so where the first order needs
++ * that many, try others: equally good ones in random order, and now and then
++ * one that is a little worse. The random numbers are the same every time.
+  */
+-static struct sched_node *
+-choose_instr(struct sched_ctx *s)
++#ifdef __aarch64__
++#define TRIES 8 /* on the device itself, while somebody waits */
++#else
++#define TRIES 400
++#endif
++#define ENOUGH 27 /* registers; allocation needs a few to spare for vectors */
++
++static signed
++try_schedule(struct sched_ctx *s, struct sched_node **all, unsigned nr,
++             unsigned *parents, unsigned *heads, struct sched_node **out,
++             uint32_t *seed, unsigned slack, signed pressure, signed give_up)
+ {
+-   int32_t min_delta = INT32_MAX;
+-   struct sched_node *best = NULL;
++   unsigned nr_heads = 0, done = 0;
++   signed max_pressure = pressure;
++
++   for (unsigned i = 0; i < nr; ++i) {
++      parents[i] = all[i]->dag.parent_count;
++      if (!parents[i])
++         heads[nr_heads++] = i;
++   }
++
++   while (nr_heads) {
++      signed min_delta = INT32_MAX;
++      unsigned best = 0, equals = 0;
++
++      *seed = *seed * 1664525 + 1013904223;
++      const signed worse = slack && (*seed >> 16) % slack == 0;
++
++      for (unsigned h = 0; h < nr_heads; ++h) {
++         signed delta = calculate_pressure_delta(all[heads[h]]->instr, s->live);
++         if (worse && delta > 0)
++            delta = MAX2(delta - 1, 1);
++         if (delta < min_delta) {
++            min_delta = delta;
++            best = h;
++            equals = 1;
++         } else if (delta == min_delta) {
++            *seed = *seed * 1664525 + 1013904223;
++            if ((*seed >> 16) % ++equals == 0)
++               best = h;
++         }
++      }
+ 
+-   list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+-      int32_t delta = calculate_pressure_delta(n->instr, s->live);
++      struct sched_node *node = all[heads[best]];
++      heads[best] = heads[--nr_heads];
++      pressure += calculate_pressure_delta(node->instr, s->live);
++      max_pressure = MAX2(pressure, max_pressure);
++      if (max_pressure >= give_up)
++         return max_pressure;
++      bi_liveness_ins_update_ssa(s->live, node->instr);
++      out[done++] = node;
+ 
+-      if (delta < min_delta) {
+-         best = n;
+-         min_delta = delta;
++      util_dynarray_foreach(&node->dag.edges, struct dag_edge, edge) {
++         struct sched_node *child = (struct sched_node *)edge->child;
++         if (--parents[child->index] == 0)
++            heads[nr_heads++] = child->index;
+       }
+    }
+ 
+-   return best;
++   assert(done == nr);
++   return max_pressure;
+ }
+ 
+ static void
+ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+ {
+-   /* off by a constant, that's ok */
++   signed live_out = 0;
+    signed pressure = 0;
+    signed orig_max_pressure = 0;
+    unsigned nr_ins = 0;
+ 
+    memcpy(s->live, block->ssa_live_out, BITSET_BYTES(ctx->ssa_alloc));
+ 
++   /* Values without a definition here count as one register each */
++   for (unsigned i = 0; i < ctx->ssa_alloc; ++i)
++      live_out += BITSET_TEST(s->live, i) ? 1 : 0;
++
++   pressure = orig_max_pressure = live_out;
+    bi_foreach_instr_in_block_rev(block, I) {
+       pressure += calculate_pressure_delta(I, s->live);
+       orig_max_pressure = MAX2(pressure, orig_max_pressure);
+@@ -240,38 +300,46 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, struct sched_ctx *s)
+       nr_ins++;
+    }
+ 
+-   memcpy(s->live, block->ssa_live_out, BITSET_BYTES(ctx->ssa_alloc));
+-
+-   /* off by a constant, that's ok */
+-   signed max_pressure = 0;
+-   pressure = 0;
+-
+-   struct sched_node **schedule = calloc(nr_ins, sizeof(struct sched_node *));
+-   nr_ins = 0;
+-
+-   while (!list_is_empty(&s->dag->heads)) {
+-      struct sched_node *node = choose_instr(s);
+-      pressure += calculate_pressure_delta(node->instr, s->live);
+-      max_pressure = MAX2(pressure, max_pressure);
+-      dag_prune_head(s->dag, &node->dag);
++   if (!nr_ins)
++      return;
+ 
+-      schedule[nr_ins++] = node;
+-      bi_liveness_ins_update_ssa(s->live, node->instr);
++   struct sched_node **all = calloc(nr_ins * 3, sizeof(*all));
++   struct sched_node **order = all + nr_ins, **best = order + nr_ins;
++   unsigned *parents = calloc(nr_ins * 2, sizeof(unsigned));
++   unsigned nr = s->nr;
++   signed max_pressure = orig_max_pressure;
++   uint32_t seed = 1;
++   bool found = false;
++
++   assert(nr <= nr_ins);
++   for (unsigned i = 0; i < nr; ++i)
++      all[i] = s->nodes[i];
++
++   for (unsigned t = 0; t < TRIES; ++t) {
++      memcpy(s->live, block->ssa_live_out, BITSET_BYTES(ctx->ssa_alloc));
++      signed got = try_schedule(s, all, nr, parents, parents + nr_ins, order,
++                                &seed, t % 4 ? 4u << (t % 4) : 0, live_out,
++                                max_pressure);
++      if (got < max_pressure) {
++         max_pressure = got;
++         found = true;
++         SWAP(order, best);
++      }
++      if (max_pressure <= ENOUGH)
++         break;
+    }
+ 
+-   /* Bail if it looks like it's worse */
+-   if (max_pressure >= orig_max_pressure) {
+-      free(schedule);
+-      return;
+-   }
++   if (ctx->stage == MESA_SHADER_FRAGMENT && getenv("PRESSURE") && nr > 100)
++      fprintf(stderr, "PRESSURE %u instructions: %d -> %d\n", nr, orig_max_pressure, max_pressure);
+ 
+    /* Apply the schedule */
+-   for (unsigned i = 0; i < nr_ins; ++i) {
+-      bi_remove_instruction(schedule[i]->instr);
+-      list_add(&schedule[i]->instr->link, &block->instructions);
++   for (unsigned i = 0; found && i < nr; ++i) {
++      bi_remove_instruction(best[i]->instr);
++      list_add(&best[i]->instr->link, &block->instructions);
+    }
+ 
+-   free(schedule);
++   free(all);
++   free(parents);
+ }
+ 
+ void
+@@ -283,8 +351,12 @@ bi_pressure_schedule(bi_context *ctx)
+       ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->ssa_alloc));
+ 
+    bi_foreach_block(ctx, block) {
+-      struct sched_ctx sctx = {.dag = create_dag(ctx, block, memctx),
+-                               .live = live};
++      unsigned n = 0;
++      bi_foreach_instr_in_block(block, I)
++         n++;
++      struct sched_ctx sctx = {.live = live};
++      sctx.nodes = ralloc_array(memctx, struct sched_node *, n + 1);
++      sctx.dag = create_dag(ctx, block, memctx, &sctx);
+ 
+       pressure_schedule_block(ctx, block, &sctx);
+    }
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index e862c65..8b3f081 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -171,6 +171,64 @@ lcra_solve(struct lcra_state *l)
+    return true;
+ }
+ 
++#ifdef __aarch64__
++#define LCRA_TRIES 30 /* on the device itself, while somebody waits */
++#else
++#define LCRA_TRIES 1000
++#endif
++
++/*
++ * The same, but where a node doesn't fit, it goes to the front and all begins
++ * again: what is hard to place gets its place first.
++ */
++static bool
++lcra_solve_retry(struct lcra_state *l, unsigned tries)
++{
++   unsigned n = 0, *order = calloc(l->node_count, sizeof(unsigned) * 2);
++   unsigned *fixed = order + l->node_count;
++   bool succ = false;
++
++   memcpy(fixed, l->solutions, sizeof(unsigned) * l->node_count);
++
++   /* Vectors first */
++   for (unsigned wide = 0; wide < 2; ++wide) {
++      for (unsigned i = 0; i < l->node_count; ++i) {
++         if (fixed[i] == ~0 && l->affinity[i] &&
++             (util_bitcount64(l->affinity[i]) >= 32) == wide)
++            order[n++] = i;
++      }
++   }
++
++   for (unsigned t = 0; t < tries && !succ; ++t) {
++      memcpy(l->solutions, fixed, sizeof(unsigned) * l->node_count);
++      succ = true;
++
++      for (unsigned k = 0; k < n && succ; ++k) {
++         const unsigned node = order[k];
++         bool fits = false;
++
++         u_foreach_bit64(r, l->affinity[node]) {
++            l->solutions[node] = r;
++            fits = lcra_test_linear(l, l->solutions, node);
++            if (fits)
++               break;
++         }
++
++         if (!fits) {
++            /* Not always all the way: two that fight would take turns */
++            const unsigned to = t % 3 == 2 ? k / 2 : 0;
++            memmove(order + to + 1, order + to, (k - to) * sizeof(unsigned));
++            order[to] = node;
++            l->spill_node = node;
++            succ = false;
++         }
++      }
++   }
++
++   free(order);
++   return succ;
++}
++
+ /* Register spilling is implemented with a cost-benefit system. Costs are set
+  * by the user. Benefits are calculated from the constraints. */
+ 
+@@ -538,7 +596,19 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
+       }
+    }
+ 
+-   *success = lcra_solve(l);
++   if (full_regs) {
++      *success = lcra_solve(l);
++   } else {
++      /* Half the registers means twice the threads, which is worth some time */
++      unsigned *before = malloc(sizeof(unsigned) * l->node_count);
++      memcpy(before, l->solutions, sizeof(unsigned) * l->node_count);
++      *success = lcra_solve(l);
++      if (!*success) {
++         memcpy(l->solutions, before, sizeof(unsigned) * l->node_count);
++         *success = lcra_solve_retry(l, LCRA_TRIES);
++      }
++      free(before);
++   }
+ 
+    return l;
+ }

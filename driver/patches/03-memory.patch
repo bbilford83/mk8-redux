@@ -1,0 +1,67 @@
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 1bf2068..1c8b659 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <errno.h>
++#include <unistd.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -132,6 +134,11 @@ pan_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    struct pan_kmod_bo *bo;
+ 
+    bo = dev->ops->bo_alloc(dev, exclusive_vm, size, flags);
++   /* On a device with little memory the application may be making room right now. */
++   for (unsigned i = 0; !bo && errno == ENOMEM && i < 100; i++) {
++      usleep(10000);
++      bo = dev->ops->bo_alloc(dev, exclusive_vm, size, flags);
++   }
+    if (!bo)
+       return NULL;
+ 
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 9b7010d..a47600c 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <errno.h>
++#include <stdlib.h>
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <pthread.h>
+@@ -269,6 +270,9 @@ panfrost_dev_query_props(struct pan_kmod_dev *dev)
+    props->gpu_id =
+       (panfrost_query_raw(dev, DRM_PANFROST_PARAM_GPU_PROD_ID, true, 0) << 16) |
+       panfrost_query_raw(dev, DRM_PANFROST_PARAM_GPU_REVISION, true, 0);
++#ifdef PC_GPU_REV   /* the PC build under drm-shim, which always says 0: the cache's keys hold this */
++   props->gpu_id |= getenv("PC_GPU_REV") ? strtoul(getenv("PC_GPU_REV"), NULL, 0) : PC_GPU_REV;
++#endif
+    props->shader_present =
+       panfrost_query_raw(dev, DRM_PANFROST_PARAM_SHADER_PRESENT, true, 0);
+    props->tiler_features =
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index ccbe4c6..fc93363 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -173,6 +173,15 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+             cmdbuf->tls_stack[s].size = cmdbuf->tls_stack[s].ptr ? size : 0;
+          }
+          batch->tlsinfo.tls.ptr = cmdbuf->tls_stack[s].ptr;
++      } else if (dev->drm_overlap && batch->tiler.heap_desc.gpu) {
++         /* As above: with two heaps tracked, batches that share one never overlap. */
++         const unsigned s = batch->tiler_heap;
++         if (size > cmdbuf->tls_stack[s].size) {
++            cmdbuf->tls_stack[s].ptr =
++               panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
++            cmdbuf->tls_stack[s].size = cmdbuf->tls_stack[s].ptr ? size : 0;
++         }
++         batch->tlsinfo.tls.ptr = cmdbuf->tls_stack[s].ptr;
+       } else {
+          batch->tlsinfo.tls.ptr =
+             panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;

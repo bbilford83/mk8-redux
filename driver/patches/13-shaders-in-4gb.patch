@@ -1,0 +1,14 @@
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -104,7 +104,10 @@
+    struct panvk_pool_properties exec_pool_props = {
+       .create_flags = panvk_device_adjust_bo_flags(
+          dev, PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_WB_MMAP),
+-      .slab_size = 16 * 1024,
++      /* A blend shader has to be in the same 4 GB as the fragment shader that calls it. Older
++       * kbase kernels put every executable BO on a 16 MB border of its own, so slabs of 16 KB
++       * leave those 4 GB after some 225 of them, and the GPU then jumps to half an address. */
++      .slab_size = pan_kmod_dev_is_kbase(dev->kmod.dev) ? 1024 * 1024 : 16 * 1024,
+       .label = "Device executable memory pool (shaders)",
+       .owns_bos = false,
+       .needs_locking = true,

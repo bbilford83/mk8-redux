@@ -1,0 +1,91 @@
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index c90768a..97320f5 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -1633,6 +1633,26 @@ panvk_draw_prepare_vs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
++/* Whether the FS texture and sampler tables were filled from the same sets for the same shader.
++ * What a set holds can't change while a command buffer that uses it is recorded, except for the
++ * push sets. Images and static UBOs share their tables with other things: no reuse with them. */
++static bool
++fs_tables_unchanged(const struct panvk_shader_desc_state *state,
++                    const struct panvk_shader_desc_info *info,
++                    const struct panvk_descriptor_state *desc_state)
++{
++   if (state->built != info || info->others.count[PANVK_BIFROST_DESC_TABLE_UBO] ||
++       info->others.count[PANVK_BIFROST_DESC_TABLE_IMG])
++      return false;
++
++   u_foreach_bit(i, info->used_set_mask) {
++      if (state->built_sets[i] != desc_state->sets[i] ||
++          desc_state->sets[i] == desc_state->push_sets[i])
++         return false;
++   }
++   return true;
++}
++
+ static VkResult
+ panvk_draw_prepare_fs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+                                     struct panvk_draw_data *draw)
+@@ -1651,6 +1671,10 @@ panvk_draw_prepare_fs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+ 
+    if (ptr.cpu) {
+       util_dynarray_append(&batch->jobs, ptr.cpu);
++   } else {
++      fs_desc_state->built = fs_desc_info;
++      u_foreach_bit(i, fs_desc_info->used_set_mask)
++         fs_desc_state->built_sets[i] = cmdbuf->state.gfx.desc_state.sets[i];
+    }
+ 
+    draw->jobs.frag_copy_desc = ptr;
+@@ -1818,6 +1842,9 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+          /* No need to setup the FS desc tables if the FS is not executed. */
+          memset(fs_desc_state, 0, sizeof(*fs_desc_state));
+       } else {
++         if (!fs_tables_unchanged(fs_desc_state, fs_desc_info, desc_state))
++            fs_desc_state->built = NULL;
++
+          result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
+             cmdbuf, desc_state, fs_desc_info, true, fs_desc_state);
+          if (result != VK_SUCCESS)
+diff --git a/src/panfrost/vulkan/panvk_cmd_desc_state.h b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+index e747ef6..2b9b264 100644
+--- a/src/panfrost/vulkan/panvk_cmd_desc_state.h
++++ b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+@@ -36,6 +36,10 @@ struct panvk_shader_desc_state {
+     * while recording instead of by a GPU job (see meta_get_copy_desc_job). */
+    void *tables_cpu[PANVK_BIFROST_DESC_TABLE_COUNT];
+    void *img_attrib_table_cpu;
++   /* What the texture and sampler tables were last filled from, by the CPU; NULL if unknown.
++    * Only kept for fragment shaders. */
++   const struct panvk_shader_desc_info *built;
++   const struct panvk_descriptor_set *built_sets[MAX_SETS];
+ #else
+    struct {
+       uint64_t dev_addr;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index 8204f5e..c608986 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -187,6 +187,10 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
+       if (!desc_count)
+          continue;
+ 
++      /* Only the dynamic offsets changed. */
++      if (shader_desc_state->built == desc_info && i != PANVK_BIFROST_DESC_TABLE_UBO)
++         continue;
++
+       struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
+          cmdbuf, desc, desc_count * desc_size, PANVK_DESCRIPTOR_SIZE);
+       if (!ptr.gpu)
+@@ -215,7 +219,7 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
+    uint32_t sampler_count =
+       desc_info->others.count[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+ 
+-   if (tex_count && !sampler_count) {
++   if (tex_count && !sampler_count && shader_desc_state->built != desc_info) {
+       struct pan_ptr sampler = panvk_cmd_alloc_desc(cmdbuf, SAMPLER);
+       if (!sampler.gpu)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;

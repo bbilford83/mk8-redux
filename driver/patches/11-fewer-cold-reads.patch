@@ -1,0 +1,28 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index c608986..f52cb2d 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -41,7 +41,9 @@ cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
+ 
+       desc_state->sets[set_idx] = set;
+ 
+-      if (set) {
++      /* Once the offsets are used up, the other sets have no dynamic buffers: don't fetch their
++       * layouts. dyn_ssbos is for v9+. */
++      if (set && (PAN_ARCH >= 9 || dynoffset_idx < info->dynamicOffsetCount)) {
+          for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
+             desc_state->dyn_buf_offsets[set_idx][b] =
+                info->pDynamicOffsets[dynoffset_idx++];
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 41aa649..5eb87f7 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1201,7 +1201,7 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
+ 
+       for (uint32_t i = 0; i < gfx_pipeline->stage_count; i++) {
+          struct vk_shader *shader = gfx_pipeline->stages[i].shader;
+-         stage_shader[shader->stage] = shader;
++         stage_shader[gfx_pipeline->stages[i].stage] = shader;
+       }
+    }
+ 

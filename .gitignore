@@ -1,0 +1,24 @@
+# Everything made from the game, and everything built, stays out of git.
+/build/
+/bin/
+/bin.new/
+/kit/target/
+/.old/
+/.update/
+/kit.txt
+/.pack
+/target/
+/dump/
+/dump.part/
+/reference/
+*.wua
+*.rpx
+*.rpl
+*.cap
+*.pack
+*.profraw
+*.profdata
+*.ppm
+*.state
+*.log
+__pycache__/

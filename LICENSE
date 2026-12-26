@@ -1,0 +1,21 @@
+MK8 Redux, copyright 2026 Whovian
+
+Two licenses:
+
+  Apache License 2.0 (LICENSES/Apache-2.0.txt)
+    src/        the recompiler
+    runtime/    the engine a recompiled Wii U game runs on,
+                all of it but runtime/native.c and native.h
+
+  MIT License (LICENSES/MIT.txt)
+    everything else, runtime/native.c and native.h included:
+    those are only about Mario Kart 8
+
+You can use, change and share all of it.
+If you share the Apache part or something made from it, section 4 of that
+license asks you to keep the copyright notices, say which files you changed, and
+pass on the credit to Whovian in NOTICE.
+
+Parts by others keep their own licenses: the driver patches and code from
+Pocket Native (the kit's window too), Mesa, and the fonts. See CREDITS.md, driver/licenses and assets.
+None of this covers Mario Kart 8 itself or anything made from its files.

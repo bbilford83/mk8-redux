@@ -1,0 +1,71 @@
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+index c4237f0..3c6e1db 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+@@ -26,6 +26,21 @@
+ 
+ #include "libpan.h"
+ 
++/* PANVK_FREE_COUNTS=1: occlusion queries that cost no batch of their own. For a program that
++ * records each command buffer for one submit, begins no query whose last use may still run, and
++ * reads results only after that submit's fence: the CPU zeroes the report and marks it available
++ * while recording, and no job writes either. */
++static bool
++free_counts(const struct panvk_query_pool *pool)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *v = getenv("PANVK_FREE_COUNTS");
++      on = v && *v == '1';
++   }
++   return on && pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION;
++}
++
+ static nir_def *
+ panvk_nir_query_report_dev_addr(nir_builder *b, nir_def *pool_addr,
+                                 nir_def *query_stride, nir_def *query)
+@@ -133,7 +148,7 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
+-   if (queryCount == 0)
++   if (queryCount == 0 || free_counts(pool))
+       return;
+ 
+    panvk_emit_clear_queries(cmd, pool, false, firstQuery, queryCount);
+@@ -198,6 +213,21 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
+ 
+    assert(index == 0);
+ 
++   if (free_counts(pool)) {
++      panvk_priv_mem_write_array(pool->mem, panvk_query_offset(pool, query),
++                                 struct panvk_query_report, pool->reports_per_query, report)
++         memset(report, 0, pool->reports_per_query * sizeof(*report));
++      panvk_priv_mem_write(pool->available_mem, panvk_query_available_offset(pool, query),
++                           struct panvk_query_available_obj, available)
++         available->value = 1;
++      cmd->state.gfx.occlusion_query.ptr = panvk_query_report_dev_addr(pool, query);
++      cmd->state.gfx.occlusion_query.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
++                                               ? MALI_OCCLUSION_MODE_COUNTER
++                                               : MALI_OCCLUSION_MODE_PREDICATE;
++      gfx_state_set_dirty(cmd, OQ);
++      return;
++   }
++
+    bool had_batch;
+    struct panvk_batch *batch = open_batch(cmd, &had_batch);
+    uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
+@@ -241,6 +271,13 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
+    const bool xfb = pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+    assert(xfb || index == 0);
+ 
++   if (free_counts(pool)) {
++      cmd->state.gfx.occlusion_query.ptr = 0;
++      cmd->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_DISABLED;
++      gfx_state_set_dirty(cmd, OQ);
++      return;
++   }
++
+    bool end_sync = cmd->cur_batch != NULL;
+ 
+    /* Close to ensure we are sync and flush caches */

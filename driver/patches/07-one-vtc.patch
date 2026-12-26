@@ -1,0 +1,142 @@
+diff --git a/src/panfrost/vulkan/jm/panvk_queue.h b/src/panfrost/vulkan/jm/panvk_queue.h
+index 3089efa..34fb5c4 100644
+--- a/src/panfrost/vulkan/jm/panvk_queue.h
++++ b/src/panfrost/vulkan/jm/panvk_queue.h
+@@ -27,6 +27,11 @@ struct panvk_gpu_queue {
+    uint32_t ov_syncs[PANVK_JM_HEAPS * 2];
+    uint8_t ov_track[2 + PANVK_JM_HEAPS];
+    uint8_t ov_next;
++   /* PANVK_ONE_VTC=n (1 to 16), with drm_overlap: a vertex/tiler job only goes to the hardware
++    * once the one before it is done, see panvk_ov_hold. */
++   uint8_t ov_lead;
++   uint32_t ov_hold, ov_frags;
++   int ov_frag_fds[16];
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index c881878..117c4ed 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -582,6 +582,51 @@ panvk_ov_submit(struct panvk_gpu_queue *queue, uint64_t jc, uint32_t reqs, uint3
+    return s;
+ }
+ 
++static int
++panvk_ov_export(struct panvk_gpu_queue *queue, unsigned s)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct drm_syncobj_handle h = {
++      .handle = queue->ov_syncs[s],
++      .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
++      .fd = -1,
++   };
++   return pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h) ? -1 : h.fd;
++}
++
++/*
++ * The hardware takes a running and a next job for each slot. With both slots full, that is four
++ * jobs of one address space, and panfrost_mmu_as_get prints a warning with a stack trace for
++ * every one above three: 450 a second in a game, a third of a millisecond each, right where a
++ * job should start. The scheduler doesn't wait for a job of its own queue to finish, only to
++ * be sent, unless its fence is hidden in a merged one. So a vertex/tiler job gets the one before it
++ * merged with the fragment job from ov_lead ago, which is done by then or nearly.
++ */
++static uint32_t
++panvk_ov_hold(struct panvk_gpu_queue *queue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   const unsigned s = queue->ov_track[OV_VTC];
++   const int old = queue->ov_lead ? queue->ov_frag_fds[queue->ov_frags % queue->ov_lead] : -1;
++   if (!s || old < 0)
++      return 0;
++
++   const int fd = panvk_ov_export(queue, s - 1);
++   if (fd < 0)
++      return 0;
++   struct drm_syncobj_handle h = {
++      .handle = queue->ov_hold,
++      .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
++      .fd = sync_merge("panvk", fd, old),
++   };
++   close(fd);
++   if (h.fd < 0)
++      return 0;
++   const int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &h);
++   close(h.fd);
++   return ret ? 0 : queue->ov_hold;
++}
++
+ static void
+ panvk_ov_finish(struct panvk_gpu_queue *queue)
+ {
+@@ -680,8 +725,14 @@ panvk_queue_submit_overlap(struct panvk_gpu_queue *queue, struct vk_queue_submit
+                                   ? pan_kmod_bo_handle(dev->tiler_heap[batch->tiler_heap]->bo)
+                                   : 0;
+             done = true;
++            uint32_t vtc_waits[nr_waits + 1];
++            unsigned nr_vtc_waits = nr_waits;
++            memcpy(vtc_waits, waits, nr_waits * sizeof(*waits));
++            const uint32_t hold = panvk_ov_hold(queue);
++            if (hold)
++               vtc_waits[nr_vtc_waits++] = hold;
+             vtc = panvk_ov_submit(
+-               queue, batch->vtc_jc.first_job, 0, &heap_bo, heap_bo ? 1 : 0, waits, nr_waits, -1,
++               queue, batch->vtc_jc.first_job, 0, &heap_bo, heap_bo ? 1 : 0, vtc_waits, nr_vtc_waits, -1,
+                BITFIELD_BIT(OV_VTC) | (all_frags ? BITFIELD_BIT(OV_FRAG) : heap),
+                BITFIELD_BIT(OV_VTC) | heap | (frag_ordered ? BITFIELD_BIT(OV_FRAG) : 0));
+             if (!frag_ordered)
+@@ -701,10 +752,16 @@ panvk_queue_submit_overlap(struct panvk_gpu_queue *queue, struct vk_queue_submit
+                   bos[nr_bos++] = h;
+             }
+             done = true;
+-            panvk_ov_submit(
++            const unsigned frag = panvk_ov_submit(
+                queue, batch->frag_jc.first_job, PANFROST_JD_REQ_FS, bos, nr_bos, waits, nr_waits,
+                vtc, BITFIELD_BIT(OV_FRAG) | (vtc >= 0 ? 0 : BITFIELD_BIT(OV_VTC)),
+                BITFIELD_BIT(OV_FRAG) | heap);
++            if (queue->ov_lead) {
++               int *fd = &queue->ov_frag_fds[queue->ov_frags++ % queue->ov_lead];
++               if (*fd >= 0)
++                  close(*fd);
++               *fd = panvk_ov_export(queue, frag);
++            }
+          }
+ 
+          if (batch->order & PANVK_BATCH_HOLD_FRAG)
+@@ -926,6 +983,13 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+    for (unsigned i = 0; !ret && device->drm_overlap && i < ARRAY_SIZE(queue->ov_syncs); i++)
+       ret = pan_kmod_sync_create(device->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED,
+                                  &queue->ov_syncs[i]);
++   for (unsigned i = 0; i < ARRAY_SIZE(queue->ov_frag_fds); i++)
++      queue->ov_frag_fds[i] = -1;
++   const char *one = getenv("PANVK_ONE_VTC");
++   if (!ret && device->drm_overlap && one) {
++      queue->ov_lead = CLAMP(atoi(one), 0, (int)ARRAY_SIZE(queue->ov_frag_fds));
++      ret = pan_kmod_sync_create(device->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED, &queue->ov_hold);
++   }
+    if (ret) {
+       result = panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+       goto err_finish_queue;
+@@ -936,6 +1000,8 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+    return VK_SUCCESS;
+ 
+ err_finish_queue:
++   if (queue->ov_hold)
++      pan_kmod_sync_destroy(device->kmod.dev, queue->ov_hold);
+    for (unsigned i = 0; i < ARRAY_SIZE(queue->ov_syncs); i++) {
+       if (queue->ov_syncs[i])
+          pan_kmod_sync_destroy(device->kmod.dev, queue->ov_syncs[i]);
+@@ -958,6 +1024,12 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
+       pan_kmod_kbase_wait_seq(dev->kmod.dev, 0);
+    vk_queue_finish(&queue->vk);
+    pan_kmod_sync_destroy(dev->kmod.dev, queue->sync);
++   if (queue->ov_hold)
++      pan_kmod_sync_destroy(dev->kmod.dev, queue->ov_hold);
++   for (unsigned i = 0; i < ARRAY_SIZE(queue->ov_frag_fds); i++) {
++      if (queue->ov_frag_fds[i] >= 0)
++         close(queue->ov_frag_fds[i]);
++   }
+    for (unsigned i = 0; dev->drm_overlap && i < ARRAY_SIZE(queue->ov_syncs); i++) {
+       if (queue->ov_syncs[i])
+          pan_kmod_sync_destroy(dev->kmod.dev, queue->ov_syncs[i]);

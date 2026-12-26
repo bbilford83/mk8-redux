@@ -1,0 +1,137 @@
+diff --git a/src/vulkan/runtime/vk_graphics_state.c b/src/vulkan/runtime/vk_graphics_state.c
+index 2099933..36aef37 100644
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -10,6 +10,7 @@
+ #include "vk_render_pass.h"
+ #include "vk_standard_sample_locations.h"
+ #include "vk_util.h"
++#include "util/mesa-blake3.h"
+ 
+ #include <assert.h>
+ 
+@@ -2212,6 +2213,34 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
+    }                                                              \
+ } while(0)
+ 
++#define VI_BITS (BITFIELD_BIT(MESA_VK_DYNAMIC_VI) |                \
++                 BITFIELD_BIT(MESA_VK_DYNAMIC_VI_BINDINGS_VALID) | \
++                 BITFIELD_BIT(MESA_VK_DYNAMIC_VI_BINDING_STRIDES))
++
++void
++vk_dynamic_graphics_state_hash(struct vk_dynamic_graphics_state *dyn)
++{
++   /* Copy to zeroed memory: no padding, nor values that are not set. */
++   struct vk_sample_locations_state sl;
++   struct vk_dynamic_graphics_state src = *dyn, tmp;
++   memset(&sl, 0, sizeof(sl));
++   memset(&tmp, 0, sizeof(tmp));
++   src.set[0] &= ~VI_BITS;
++   src.copied_hash[0] = 0;
++   tmp.ms.sample_locations = &sl;
++   vk_dynamic_graphics_state_copy(&tmp, &src);
++   tmp.ms.sample_locations = NULL;
++
++   struct mesa_blake3 ctx;
++   blake3_hash hash;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, &tmp, sizeof(tmp));
++   _mesa_blake3_update(&ctx, &sl, sizeof(sl));
++   _mesa_blake3_update(&ctx, src.set, sizeof(src.set));
++   _mesa_blake3_final(&ctx, hash);
++   memcpy(dyn->copied_hash, hash, sizeof(dyn->copied_hash));
++}
++
+ void
+ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+                                const struct vk_dynamic_graphics_state *src)
+@@ -2228,6 +2257,15 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+ #define COPY_IF_SET(STATE, state) \
+    if (IS_SET_IN_SRC(STATE)) SET_DYN_VALUE(dst, STATE, state, src->state)
+ 
++   /* dst still has these values if the last state copied to it was equal and nothing it sets
++    * was changed since. A draw clears the dirty bits, but none is valid after changing a state
++    * the bound pipeline sets (VUID-vkCmdDraw-None-08608); the states that don't follow that
++    * rule are copied below the label. */
++   bool same = src->copied_hash[0] && src->copied_hash[0] == dst->copied_hash[0] &&
++               src->copied_hash[1] == dst->copied_hash[1];
++   for (uint32_t w = 0; w < ARRAY_SIZE(dst->dirty); w++)
++      same &= !(dst->dirty[w] & src->set[w] & (w ? ~0u : ~VI_BITS));
++
+    if (IS_SET_IN_SRC(VI)) {
+       assert(dst->vi != NULL);
+       COPY_MEMBER(VI, vi->bindings_valid);
+@@ -2254,6 +2292,10 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+       }
+    }
+ 
++   if (same)
++      goto same;
++   memcpy(dst->copied_hash, src->copied_hash, sizeof(dst->copied_hash));
++
+    COPY_IF_SET(IA_PRIMITIVE_TOPOLOGY, ia.primitive_topology);
+    COPY_IF_SET(IA_PRIMITIVE_RESTART_ENABLE, ia.primitive_restart_enable);
+    COPY_IF_SET(TS_PATCH_CONTROL_POINTS, ts.patch_control_points);
+@@ -2406,6 +2448,7 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+       }
+    }
+ 
++same:
+    COPY_IF_SET(RP_ATTACHMENTS, rp.attachments);
+ 
+    if (IS_SET_IN_SRC(INPUT_ATTACHMENT_MAP)) {
+diff --git a/src/vulkan/runtime/vk_graphics_state.h b/src/vulkan/runtime/vk_graphics_state.h
+index a16c9ad..e6d177f 100644
+--- a/src/vulkan/runtime/vk_graphics_state.h
++++ b/src/vulkan/runtime/vk_graphics_state.h
+@@ -995,6 +995,10 @@ struct vk_dynamic_graphics_state {
+    /** MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP */
+    struct vk_color_attachment_location_state cal;
+ 
++   /** Hash of what vk_dynamic_graphics_state_copy() copies up to its "same" label, vertex input
++    * aside; 0 if unknown. In a command buffer: that of the last state copied to it. */
++   uint64_t copied_hash[2];
++
+    /** For pipelines, which bits of dynamic state are set */
+    BITSET_DECLARE(set, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+ 
+@@ -1296,6 +1300,10 @@ vk_dynamic_graphics_state_any_dirty(const struct vk_dynamic_graphics_state *d)
+  * :param dst:  |out| Copy destination
+  * :param src:  |in|  Copy source
+  */
++/** Fill copied_hash, so that copying equal states one after the other is cheap */
++void
++vk_dynamic_graphics_state_hash(struct vk_dynamic_graphics_state *dyn);
++
+ void
+ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+                                const struct vk_dynamic_graphics_state *src);
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index d134e22..41aa649 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -2065,6 +2065,7 @@ vk_create_graphics_pipeline(struct vk_device *device,
+       pipeline->linked.dynamic.ms.sample_locations =
+          &pipeline->linked._dynamic_sl;
+       vk_dynamic_graphics_state_fill(&pipeline->linked.dynamic, &state_tmp);
++      vk_dynamic_graphics_state_hash(&pipeline->linked.dynamic);
+    }
+ 
+    if (bin_info != NULL && bin_info->binaryCount > 0) {
+diff --git a/src/vulkan/runtime/vk_shader.c b/src/vulkan/runtime/vk_shader.c
+index 8feebee..c9c42e0 100644
+--- a/src/vulkan/runtime/vk_shader.c
++++ b/src/vulkan/runtime/vk_shader.c
+@@ -772,8 +772,11 @@ vk_common_CmdBindShadersEXT(VkCommandBuffer commandBuffer,
+    }
+ 
+    vk_cmd_unbind_pipelines_for_stages(cmd_buffer, vk_stages);
+-   if (vk_stages & ~VK_SHADER_STAGE_COMPUTE_BIT)
++   if (vk_stages & ~VK_SHADER_STAGE_COMPUTE_BIT) {
+       vk_cmd_set_rp_attachments(cmd_buffer, ~0);
++      /* All states are dynamic now: see vk_dynamic_graphics_state_copy(). */
++      cmd_buffer->dynamic_graphics_state.copied_hash[0] = 0;
++   }
+ 
+    ops->cmd_bind_shaders(cmd_buffer, stageCount, stages, shaders);
+ }

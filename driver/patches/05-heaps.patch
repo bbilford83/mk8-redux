@@ -1,0 +1,120 @@
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index 1f5888c..64ef213 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -148,7 +148,7 @@ struct panvk_cmd_buffer {
+    struct {
+       uint64_t ptr;
+       unsigned size;
+-   } tls_stack[2];
++   } tls_stack[PANVK_JM_HEAPS];
+ 
+    /* kbase: a barrier or event wait whose second scope reaches the vertex/tiler jobs was
+     * recorded and no batch has taken it yet (PANVK_BATCH_WAIT_FRAG). Reset with the command
+diff --git a/src/panfrost/vulkan/jm/panvk_queue.h b/src/panfrost/vulkan/jm/panvk_queue.h
+index 3fcde4b..3089efa 100644
+--- a/src/panfrost/vulkan/jm/panvk_queue.h
++++ b/src/panfrost/vulkan/jm/panvk_queue.h
+@@ -24,8 +24,8 @@ struct panvk_gpu_queue {
+    bool kbase_frag_wait;
+    /* DRM with drm_overlap: the syncobjs its jobs signal, and for each track (vertex/tiler,
+     * fragment, tiler heap 0 and 1) the one holding the newest job on it, plus one; 0 for none. */
+-   uint32_t ov_syncs[8];
+-   uint8_t ov_track[4];
++   uint32_t ov_syncs[PANVK_JM_HEAPS * 2];
++   uint8_t ov_track[2 + PANVK_JM_HEAPS];
+    uint8_t ov_next;
+ };
+ 
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index da1e732..899a747 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -374,9 +374,10 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
+    if (dev->tiler_heap[1]) {
+       batch->tiler_heap = cmdbuf->next_tiler_heap
+                              ? cmdbuf->next_tiler_heap - 1
+-                             : p_atomic_read(&dev->tiler_heap_next) & 1;
+-      cmdbuf->next_tiler_heap = (batch->tiler_heap ^ 1) + 1;
+-      p_atomic_set(&dev->tiler_heap_next, batch->tiler_heap ^ 1);
++                             : p_atomic_read(&dev->tiler_heap_next);
++      const unsigned next = (batch->tiler_heap + 1) % dev->tiler_heaps;
++      cmdbuf->next_tiler_heap = next + 1;
++      p_atomic_set(&dev->tiler_heap_next, next);
+    }
+    const struct panvk_priv_bo *heap = dev->tiler_heap[batch->tiler_heap];
+ 
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index 938cd41..c881878 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -669,6 +669,10 @@ panvk_queue_submit_overlap(struct panvk_gpu_queue *queue, struct vk_queue_submit
+             queue->kbase_frag_wait = true;
+ 
+          int vtc = -1;
++         if (getenv("PANVK_OV_LOG"))
++            fprintf(stderr, "OV bos %u heap %d vtc %d tiler %d frag %d%s%s%s\n", batch->fb.bo_count,
++                    has_heap ? (int)batch->tiler_heap : -1, !!batch->vtc_jc.first_job, !!batch->vtc_jc.first_tiler, !!batch->frag_jc.first_job,
++                    queue->kbase_frag_wait ? " waits" : "", batch->order & PANVK_BATCH_HOLD_FRAG ? " holds" : "", batch->order & PANVK_BATCH_FRAG_ORDERED ? " ordered" : "");
+          if (batch->vtc_jc.first_job) {
+             const bool frag_ordered = batch->order & PANVK_BATCH_FRAG_ORDERED;
+             const bool all_frags = queue->kbase_frag_wait || !has_heap || frag_ordered;
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 622a1b0..dcccb4a 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -69,11 +69,12 @@ struct panvk_device {
+       struct pan_kmod_allocator allocator;
+    } kmod;
+ 
++#define PANVK_JM_HEAPS 8
+    /* JM tiler heaps. kbase gets two, and batches take turns (tiler_heap_next): a vertex/tiler
+     * job may then run while the previous batch's fragment job still reads the other one. The DRM
+     * path has [0] only, unless PANVK_DRM_OVERLAP=1 (drm_overlap) gives it the same scheme. */
+-   struct panvk_priv_bo *tiler_heap[2];
+-   unsigned tiler_heap_next;
++   struct panvk_priv_bo *tiler_heap[PANVK_JM_HEAPS];
++   unsigned tiler_heap_next, tiler_heaps;   /* PANVK_HEAPS=n with drm_overlap: 2 to 8 */
+    bool drm_overlap;
+    struct panvk_priv_bo *sample_positions;
+    /* v6/v7 tessellation: the domain points and index buffers the tessellator writes, reused by
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 8e46aa0..c504386 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -755,8 +755,11 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    const char *overlap = getenv("PANVK_DRM_OVERLAP");
+    device->drm_overlap =
+       !pan_kmod_dev_is_kbase(device->kmod.dev) && overlap && atoi(overlap);
+-   for (unsigned i = 0;
+-        i < (pan_kmod_dev_is_kbase(device->kmod.dev) || device->drm_overlap ? 2 : 1); i++) {
++   const char *heaps = getenv("PANVK_HEAPS");
++   device->tiler_heaps = pan_kmod_dev_is_kbase(device->kmod.dev) ? 2
++                         : !device->drm_overlap                  ? 1
++                         : heaps ? CLAMP(atoi(heaps), 2, PANVK_JM_HEAPS) : 2;
++   for (unsigned i = 0; i < device->tiler_heaps; i++) {
+       result = panvk_priv_bo_create(
+          device, 128 * 1024 * 1024,
+          PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
+@@ -912,8 +915,8 @@ err_free_priv_bos:
+    simple_mtx_destroy(&device->poly_heap.init_lock);
+ #endif
+    panvk_priv_bo_unref(device->tess_heap);
+-   panvk_priv_bo_unref(device->tiler_heap[0]);
+-   panvk_priv_bo_unref(device->tiler_heap[1]);
++   for (unsigned i = 0; i < PANVK_JM_HEAPS; i++)
++      panvk_priv_bo_unref(device->tiler_heap[i]);
+    panvk_device_cleanup_mempools(device);
+    vk_free(&device->vk.alloc, device->dump_region_size);
+    pan_kmod_vm_destroy(device->kmod.vm);
+@@ -975,8 +978,8 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
+    simple_mtx_destroy(&device->poly_heap.init_lock);
+ #endif
+    panvk_priv_bo_unref(device->tess_heap);
+-   panvk_priv_bo_unref(device->tiler_heap[0]);
+-   panvk_priv_bo_unref(device->tiler_heap[1]);
++   for (unsigned i = 0; i < PANVK_JM_HEAPS; i++)
++      panvk_priv_bo_unref(device->tiler_heap[i]);
+    panvk_priv_bo_unref(device->sample_positions);
+    panvk_device_cleanup_mempools(device);
+    vk_free(&device->vk.alloc, device->dump_region_size);

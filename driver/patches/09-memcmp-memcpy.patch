@@ -1,0 +1,95 @@
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index e6e76c0..ca00ca5 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -59,6 +59,7 @@ libpanvk_files = files(
+   'panvk_host_copy.c',
+   'panvk_image.c',
+   'panvk_instance.c',
++  'panvk_mem.c',
+   'panvk_mempool.c',
+   'panvk_nir_lower_cooperative_matrix.c',
+   'panvk_nir_lower_gs.c',
+diff --git a/src/panfrost/vulkan/panvk_mem.c b/src/panfrost/vulkan/panvk_mem.c
+new file mode 100644
+index 0000000..35ec43b
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_mem.c
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: MIT */
++
++/* zig's compiler_rt has a memcmp() that goes byte by byte and a memcpy() that copies the first
++ * byte and up to seven last ones like that, and links them into the driver instead of libc's. */
++#if defined(__aarch64__) && defined(__clang__)
++
++#include <arm_neon.h>
++#include <stddef.h>
++#include <stdint.h>
++
++typedef uint64_t __attribute__((aligned(1), may_alias)) u64u;
++typedef uint32_t __attribute__((aligned(1), may_alias)) u32u;
++typedef uint16_t __attribute__((aligned(1), may_alias)) u16u;
++
++int memcmp(const void *a, const void *b, size_t n);
++int bcmp(const void *a, const void *b, size_t n);
++void *memcpy(void *restrict dst, const void *restrict src, size_t n);
++
++/* no_builtin: or these may be compiled to calls of themselves */
++#define MEM __attribute__((no_builtin, visibility("hidden")))
++
++MEM int
++memcmp(const void *a, const void *b, size_t n)
++{
++   const uint8_t *p = a, *q = b;
++
++   for (; n >= 8; p += 8, q += 8, n -= 8) {
++      uint64_t x = *(const u64u *)p, y = *(const u64u *)q;
++      if (x != y)
++         return __builtin_bswap64(x) < __builtin_bswap64(y) ? -1 : 1;
++   }
++   for (; n; p++, q++, n--) {
++      if (*p != *q)
++         return *p - *q;
++   }
++   return 0;
++}
++
++MEM int
++bcmp(const void *a, const void *b, size_t n)
++{
++   return memcmp(a, b, n);
++}
++
++MEM void *
++memcpy(void *restrict dst, const void *restrict src, size_t n)
++{
++   uint8_t *d = dst;
++   const uint8_t *s = src;
++
++   if (n >= 16) {
++      /* The last 16 bytes may overlap the ones before. */
++      uint8x16_t last = vld1q_u8(s + n - 16);
++      uint8_t *end = d + n - 16;
++      for (; n > 64; d += 64, s += 64, n -= 64)
++         vst1q_u8_x4(d, vld1q_u8_x4(s));
++      for (; n > 16; d += 16, s += 16, n -= 16)
++         vst1q_u8(d, vld1q_u8(s));
++      vst1q_u8(end, last);
++   } else if (n >= 8) {
++      uint64_t first = *(const u64u *)s, last = *(const u64u *)(s + n - 8);
++      *(u64u *)d = first;
++      *(u64u *)(d + n - 8) = last;
++   } else if (n >= 4) {
++      uint32_t first = *(const u32u *)s, last = *(const u32u *)(s + n - 4);
++      *(u32u *)d = first;
++      *(u32u *)(d + n - 4) = last;
++   } else if (n) {
++      uint8_t last = s[n - 1];
++      if (n > 1)
++         *(u16u *)d = *(const u16u *)s;
++      d[n - 1] = last;
++   }
++   return dst;
++}
++
++#endif

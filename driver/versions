@@ -1,0 +1,11 @@
+# What scripts/fetch.sh gets and scripts/build-driver.sh checks.
+MESA_URL=https://github.com/JimVulkan/mali-panvk.git
+MESA_COMMIT=58f2c55854bd48b18df756edb11f187af9cd2fde
+MESON=1.12.1
+MESON_URL=https://files.pythonhosted.org/packages/f9/c9/8c9983f4f3d9c4e22fd76bcf8cd053e4472aefae45fd044669b6daa34b53/meson-1.12.1.tar.gz
+MESON_SHA256=ab0a6ca09f8ef70c564c8241fb5a23957886a0b53fb58412b5e07eaf07dba743
+ZIG=0.13.0
+ZIG_URL=https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+ZIG_SHA256=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
+GLSLANG_URL=https://github.com/KhronosGroup/glslang.git
+GLSLANG_COMMIT=1062752a891c95b2bfeed9e356562d88f9df84ac
