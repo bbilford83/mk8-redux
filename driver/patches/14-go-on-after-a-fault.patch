@@ -1,0 +1,55 @@
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -279,6 +279,8 @@
+    unsigned in_flight;               /* submissions */
+    pthread_t thread;
+    bool thread_started, stop, fence_warned;
++   bool faulted;                     /* an atom failed since the queue was last empty */
++   unsigned failed;                  /* atoms, over all */
+ };
+ 
+ struct kbase_kmod_dev {
+@@ -1717,8 +1719,10 @@
+                   q->fence_warned = true;
+                }
+             } else {
+-               mesa_loge("kbase: atom %u finished with event code %u, not DONE", an,
+-                         ev[i].event_code);
++               if (q->failed++ < 16)
++                  mesa_loge("kbase: atom %u finished with event code %u, not DONE", an,
++                            ev[i].event_code);
++               q->faulted = true;
+                sub->ok = false;
+             }
+          }
+@@ -1825,6 +1829,17 @@
+       q->thread_started = true;
+    }
+ 
++   /* After a page fault kbase takes the context's memory away from the GPU until nothing of it is
++    * left to run. With always something queued that never happens, and every job after the fault
++    * fails too. So let the queue run empty once. */
++   if (q->faulted) {
++      while (q->in_flight)
++         pthread_cond_wait(&q->cond, &q->lock);
++      q->faulted = false;
++      usleep(2000); /* the events come before the kernel is through with the context */
++      mesa_logw("kbase: went on after a fault, %u atoms failed so far", q->failed);
++   }
++
+    const uint64_t seq = q->next_seq++;
+    const bool fence =
+       fence_fd && (nr_atoms || q->track[0] || q->track[1]);
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -81,6 +81,10 @@
+ panvk_kbase_report_faults(struct panvk_device *dev, struct panvk_cmd_buffer *const *cmdbufs,
+                           unsigned nr_cmdbufs)
+ {
++   static bool said; /* the first is the one that tells something, and there may be thousands */
++   if (said)
++      return;
++   said = true;
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+    unsigned b = 0;
+    for (uint32_t j = 0; j < nr_cmdbufs; ++j) {

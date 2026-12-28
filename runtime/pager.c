@@ -2,6 +2,7 @@
 #include "pager.h"
 #include "state.h"
 #include <errno.h>
+#include <glob.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <pthread.h>
@@ -171,13 +172,26 @@ static long code_reads(void) {                 // pages of files that had to be 
     if (f) fclose(f);
     return n;
 }
+static int64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
 static long free_mb, truly;                    // with what is reserved; and without, whatever PAGER=2 pretends
+// Pages that Mali's own kernel driver has back and keeps for the next time, up to 64 MiB for the device and as many for
+// each program. Linux gets them when it's short, but doesn't count them.
+static long pooled(void) {
+    static char of[2][160] = {"/sys/class/misc/mali0/device/mem_pool_size"}; static int64_t looked; long pages = 0;
+    if (!looked || now_ms() - looked > 2000) {     // ours, which is there once the GPU is in use
+        glob_t g; char ours[80]; looked = now_ms(); snprintf(ours, sizeof ours, "/sys/kernel/debug/mali0/ctx/%d_*/mem_pool_size", (int)getpid());
+        if (!glob(ours, 0, NULL, &g)) { snprintf(of[1], sizeof of[1], "%s", g.gl_pathv[0]); globfree(&g); }
+    }
+    for (int i = 0; i < 2; i++) { FILE *f = of[i][0] ? fopen(of[i], "r") : NULL; long n = 0; if (f) { if (fscanf(f, "%ld", &n) == 1) pages += n; fclose(f); } }
+    return pages / 256;
+}
 static long available(void) {                  // MiB, for the GPU too: its driver can't have what is reserved for movable pages (CMA)
     FILE *f = fopen("/proc/meminfo", "r"); char line[128]; long all = 0, reserved = 0;
     while (f && fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %ld", &all) != 1) sscanf(line, "CmaFree: %ld", &reserved);
     if (f) fclose(f);
-    free_mb = all >> 10;
-    return truly = (all - reserved) >> 10;
+    const long more = pooled();
+    free_mb = (all >> 10) + more;
+    return truly = ((all - reserved) >> 10) + more;
 }
 static void visit_next(bool now) { visit(hand, now); if (++hand == count) { hand = 0; rounds++; } }
 // Whoever wants more than there is packs something first. Loading a course would otherwise
@@ -186,7 +200,6 @@ static void visit_next(bool now) { visit(hand, now); if (++hand == count) { hand
 // smaller. By one thread, and it holds nobody up. Not while the game loads from the card.
 static uint32_t hard;                          // units inside that don't get smaller and only wait for the card
 static int64_t loading;                        // when it last did, in ms
-static int64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
 static void spill(uint32_t n) {
     Unit *u = &units[n];
     pthread_mutex_lock(&lock);

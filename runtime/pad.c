@@ -8,11 +8,13 @@
 // it, with the menu open too. All go by the handheld's own buttons, whatever the menu has put on them.
 #include "runtime.h"
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/input.h>
 #include <math.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+bool setting_on(const char *name) { const char *v = getenv(name); return v && *v && strcmp(v, "0"); }
 
 static u32 buttons;
 static float sticks[4];                        // left x and y, right x and y; up is 1
@@ -210,7 +212,43 @@ static void *pad_thread(void *unused) {
     }
     return NULL;
 }
-static void pad_start(void) { pthread_t t; if (!pthread_create(&t, NULL, pad_thread, NULL)) pthread_detach(t); }
+// The lower panel's touch screen, as Pocket Native finds it (input.rs): TOUCH_BOTTOM or BANANA_TOUCH says where it is,
+// else the RG DS's, and TOUCH_TOP the upper one's for when the screens are swapped; TOUCH_FLIP=x, y or xy mirrors it.
+static u32 finger;                             // bit 31: down; x of 1280 above y of 720, on the GamePad's picture
+bool pad_touch(u32 *x, u32 *y) { const u32 now = __atomic_load_n(&finger, __ATOMIC_RELAXED); *x = now >> 16 & 0x7fff; *y = now & 0xffff; return now >> 31; }
+void pad_touched(bool down, u32 x, u32 y) { __atomic_store_n(&finger, down ? 1u << 31 | x << 16 | y : finger & 0x7fffffff, __ATOMIC_RELAXED); }   // from android/app.c
+static void *touch_thread(void *unused) {
+    (void)unused; const char *where = setting_on("SCREENS_SWAPPED") ? getenv("TOUCH_TOP") ? getenv("TOUCH_TOP") : "fe5c0000.i2c" : getenv("TOUCH_BOTTOM") ? getenv("TOUCH_BOTTOM") : getenv("BANANA_TOUCH") ? getenv("BANANA_TOUCH") : "fe5e0000.i2c", *flip = getenv("TOUCH_FLIP") ? getenv("TOUCH_FLIP") : "";
+    int f = -1; struct input_absinfo rx, ry; char path[64], real[PATH_MAX];
+    for (int i = 0; i < 32 && f < 0; i++) {
+        snprintf(path, sizeof path, "/sys/class/input/event%d/device", i); if (!realpath(path, real) || !strstr(real, where)) continue;
+        snprintf(path, sizeof path, "/dev/input/event%d", i); f = open(path, O_RDONLY | O_CLOEXEC);
+        if (f >= 0 && (ioctl(f, EVIOCGABS(ABS_MT_POSITION_X), &rx) < 0 || ioctl(f, EVIOCGABS(ABS_MT_POSITION_Y), &ry) < 0 || rx.maximum <= rx.minimum || ry.maximum <= ry.minimum)) { close(f); f = -1; }
+    }
+    if (f < 0) { fprintf(stderr, "touch: none\n"); return NULL; }
+    fprintf(stderr, "touch: %s, %d by %d\n", path, rx.maximum, ry.maximum);
+    int slot = 0, x = 0, y = 0; bool down = false;   // the first finger's only: the game takes one
+    for (struct input_event e; read(f, &e, sizeof e) == sizeof e;) {
+        if (e.type == EV_ABS && e.code == ABS_MT_SLOT) slot = e.value;
+        else if (e.type == EV_ABS && !slot && e.code == ABS_MT_TRACKING_ID) down = e.value >= 0;
+        else if (e.type == EV_ABS && !slot && e.code == ABS_MT_POSITION_X) x = e.value;
+        else if (e.type == EV_ABS && !slot && e.code == ABS_MT_POSITION_Y) y = e.value;
+        else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+            const int fx = strchr(flip, 'x') ? rx.minimum + rx.maximum - x : x, fy = strchr(flip, 'y') ? ry.minimum + ry.maximum - y : y;
+            const int at = (fx - rx.minimum) * 1280 / (rx.maximum - rx.minimum + 1), down_by = fy - ry.minimum, tall = ry.maximum - ry.minimum + 1;
+            const int of = setting_on("STRETCH") ? down_by * 720 / tall : down_by * 960 / tall - 120;   // else 16:9 in the middle of 4:3
+            __atomic_store_n(&finger, down && of >= 0 && of < 720 ? 1u << 31 | (u32)at << 16 | (u32)of : finger & 0x7fffffff, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+static void pad_start(void) { pthread_t t; if (!pthread_create(&t, NULL, pad_thread, NULL)) pthread_detach(t);
+#ifndef __ANDROID__
+    if (setting_on("BOTTOM") && !pthread_create(&t, NULL, touch_thread, NULL)) pthread_detach(t);
+#else
+    (void)touch_thread;
+#endif
+}
 // What is held, with the sticks as buttons too, as the console adds them.
 u32 pad_read(float out[4]) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;

@@ -5,9 +5,11 @@
 #define _GNU_SOURCE
 #include "../runtime/texts.h"
 #include <fcntl.h>
+#ifndef _WIN32                                 // there scripts/build-makeshaders.sh puts windows.h before it all
 #include <pthread.h>
-#include <stdio.h>
 #include <sys/mman.h>
+#endif
+#include <stdio.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -64,7 +66,7 @@ static MAYBE bool unpack(const u8 *p, size_t size, u32 until, Take *take, void *
 
 // --- texts ---
 
-typedef struct { char *text; u64_t name; bool pixel, spare; } Made;   // spare: only a PC uses it, whose driver can't push as much
+typedef struct { char *text; u64_t name; bool pixel, spare; } Made;   // spare: only PCs and phones use it, whose drivers can't push as much
 enum { MADE_MOST = 8 };
 static void made_add(Made *made, u32 *n, const char *text, bool pixel, bool spare) {
     const u64_t name = hash(text, strlen(text), 21);
@@ -88,7 +90,7 @@ static MAYBE u32 program_texts(const u8 *const code[2], const u32 bytes[2], cons
         const char *plain = joined ? few[i] : both[i]->text; u8 from[32], at[32]; u32 count, ringed;
         const char *text = pushed(plain, both, i ? 0 : 32, from, at, &count, &ringed, room, ROOM);
         made_add(made, &n, text, i, false);
-        if (text != plain && (i ? 0 : 32) + count > 16) made_add(made, &n, plain, i, true);   // 256 bytes are what a PC's drivers push
+        if (text != plain && (i ? 0 : 32) + count > 8) made_add(made, &n, plain, i, true);   // 128 bytes are what every driver pushes
     }
     free(few[0]); free(few[1]); free(v.text); free(p.text);
     return n;

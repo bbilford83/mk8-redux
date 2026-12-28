@@ -10,6 +10,7 @@ mod written;
 mod setup;
 mod sha256;
 mod objflow;
+mod pc;
 mod place;
 mod profile;
 mod tex;
@@ -91,6 +92,8 @@ fn main() {
         ["profile", rpx, counts, calls, out] => std::fs::read(rpx).map_err(|e| format!("{rpx}: {e}")).and_then(|f| written::profile(f, counts, calls, std::path::Path::new(out))),
         ["setup", game, out] => setup::all(game, std::path::Path::new(out), None),
         ["setup", game, out, only] => setup::all(game, std::path::Path::new(out), Some(only)),
+        ["pc", kit, game, out] => pc::all(std::path::Path::new(kit), game, std::path::Path::new(out)),
+        ["make", game, folder] => pc::app(game, std::path::Path::new(folder)),
         // The same words as `emit` below, as written code; see `words`.
         ["native-words", words, out, ref changes @ ..] => std::fs::read_to_string(words).map_err(|e| format!("{words}: {e}")).and_then(|t| written::words(&t, native::How::named(changes)?, std::path::Path::new(out))),
         // For tests/cpu: hex instruction words in, one line of C out for each.

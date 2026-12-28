@@ -6,6 +6,7 @@
 #include "runtime.h"
 #include "screen.h"
 #include "panel.h"
+#include <dirent.h>
 #include <math.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -14,7 +15,7 @@
 
 enum { W = 640, H = 480, X0 = 120, Y0 = 16, X1 = 520, Y1 = 464, ROW = 19, SEEN = 17, BIG = 0, SMALL = 1 };
 enum { PANEL = 0x0d1420, EDGE = 0x286ed2, HEADER = 0x12284c, HIGHLIGHT = 0x18407c, TEXT = 0xe6eef8, DIM = 0x8298b6, ACCENT = 0x5aaaff, WARNING = 0xffc45a, LINE = 0x203048 };
-enum { K_UP = 544, K_DOWN, K_LEFT, K_RIGHT, K_A = 305, K_B = 304, K_X = 307, K_L3 = 317, K_ZR = 313, K_FN = 708, K_HOME = 316 };
+enum { K_UP = 544, K_DOWN, K_LEFT, K_RIGHT, K_A = 305, K_B = 304, K_X = 307, K_L3 = 317, K_ZR = 313, K_FN = 708, K_HOME = 316, K_PAUSE = 119 };
 
 // --- settings ---
 
@@ -38,11 +39,26 @@ static const Setting settings[] = {
     {"KART_EVERY", "Distant kart AI", "Update rate of distant computer karts.", {"2", "1", "3"}, {"Medium", "High", "Low"}, false},
     {"RACERS", "Racers", "Number of karts. Fewer improves performance. Applies from the next race.", {"12", "10", "8", "6", "4"}, {"12", "10", "8", "6", "4"}, false},
     {"VOLUME", "Volume", "Game volume.", {"100", "80", "60", "40", "20", "0"}, {"100 %", "80 %", "60 %", "40 %", "20 %", "Off"}, false},
-    {"SHOW_FPS", "Show FPS", "Shows the frame rate.", {"0", "1"}, {"Off", "On"}, false},
+    {"SHOW_FPS", "Show FPS", "Shows the frame rate in the bottom right.", {"0", "1"}, {"Off", "On"}, false},
+#ifdef __ANDROID__
+    {"SHOW_TEMPERATURE", "Show temperature", "Shows the battery temperature in the bottom right.", {"0", "1"}, {"Off", "On"}, false},
+#else
+    {"SHOW_TEMPERATURE", "Show temperature", "Shows the temperature in the bottom right.", {"0", "1"}, {"Off", "On"}, false},
+#endif
+    {"SHOW_BATTERY", "Show battery", "Shows the battery level in the bottom left.", {"0", "1"}, {"Off", "On"}, false},
+    {"SHOW_CLOCK", "Show clock", "Shows the time in the bottom left.", {"0", "1"}, {"Off", "On"}, false},
+    // only with two screens, see buttons_at
+#ifdef __ANDROID__
+    {"BOTTOM", "Bottom screen", "Shows the GamePad screen.", {"0", "1"}, {"Off", "GamePad"}, true},
+#else
+    {"BOTTOM", "Bottom screen", "Shows the GamePad screen. Lowers performance slightly.", {"0", "3"}, {"Off", "GamePad"}, true},
+#endif
+    {"STRETCH", "Fill the display", "Stretches the GamePad screen to fill its display.", {"0", "1"}, {"Off", "Bottom screen"}, false},
+    {"SCREENS_SWAPPED", "Layout", "Swapped shows the game on the bottom screen.", {"0", "1"}, {"Standard", "Swapped"}, true},
 };
-enum { SETTINGS = sizeof settings / sizeof *settings, BUTTONS = SETTINGS, SETTING_ROWS };   // the last row leads to the buttons
+enum { SETTINGS = sizeof settings / sizeof *settings, FOR_TWO = 3 };
+static int buttons_at = SETTINGS - FOR_TWO;    // the last row, which leads to the buttons
 static char file[600]; static int chosen[SETTINGS]; static bool kept[SETTINGS];   // kept: in the file
-bool setting_on(const char *name) { const char *v = getenv(name); return v && *v && strcmp(v, "0"); }
 static void apply(int i) { if (setenv(settings[i].name, settings[i].values[chosen[i]], 1)) perror("setenv"); }
 static void settings_save(void) {
     char part[610]; snprintf(part, sizeof part, "%s.new", file);
@@ -125,7 +141,7 @@ static void text_on(u32 *to, int width, int height, int face, const char *s, int
         const Glyph *g = glyph(face, letter(&s)); if (!g) continue;
         for (int v = 0; v < g->h; v++) for (int u = 0; u < g->w; u++) {
             const int px = x + g->left + u, py = y + g->top + v; if (px < 0 || py < 0 || px >= width || py >= height) continue;
-            const u32 a = atlas[(u32)(g->y + v) * atlas_width + (u32)(g->x + u)], was = to[py * width + px]; u32 now = 255u << 24;
+            const u32 a = atlas[(u32)(g->y + v) * atlas_width + (u32)(g->x + u)], was = to[py * width + px]; u32 now = (255 * a + (was >> 24) * (255 - a)) / 255 << 24;
             for (int k = 0; k < 24; k += 8) now |= ((rgb >> k & 255) * a + (was >> k & 255) * (255 - a)) / 255 << k;
             to[py * width + px] = now;
         }
@@ -161,10 +177,10 @@ static const char *slot_help(void) {
     if (sure) return slots == SAVE ? "The existing save state will be overwritten." : "Unsaved progress will be lost, including newer records.";
     return slots == SAVE ? "Save states only work with this version of MK8 Redux." : "Restarts the game and loads the save state.";
 }
-static int rows_now(void) { return in_buttons ? PAD_KEYS + 1 : in_settings ? SETTING_ROWS : slots ? SLOTS : MAIN_ROWS; }
+static int rows_now(void) { return in_buttons ? PAD_KEYS + 1 : in_settings ? buttons_at + 1 : slots ? SLOTS : MAIN_ROWS; }
 static const char *settings_help(void) {
     if (in_buttons) return cursor == PAD_KEYS ? "Restore the default mapping." : asks ? "Press a button or move a stick. B or FN cancels." : "Menu buttons can't be changed.";
-    return cursor == BUTTONS ? "Button mapping." : settings[cursor].help;
+    return cursor == buttons_at ? "Button mapping." : settings[cursor].help;
 }
 static void draw(void) {
     memcpy(canvas, below, sizeof canvas);
@@ -191,14 +207,14 @@ static void draw(void) {
             if (key && !wait) text(BIG, key, X1 - 18, y, on ? TEXT : ACCENT, true);
             continue;
         }
-        if (in_settings && i == BUTTONS) { text(BIG, "Controls", X0 + 22, y, TEXT, false); text(BIG, "→", X1 - 18, y, ACCENT, true); continue; }
+        if (in_settings && i == buttons_at) { text(BIG, "Controls", X0 + 22, y, TEXT, false); text(BIG, "→", X1 - 18, y, ACCENT, true); continue; }
         text(BIG, in_settings ? settings[i].label : main_rows[i], X0 + 22, y, TEXT, false);
         if (in_settings) text(BIG, settings[i].shown[chosen[i]], X1 - 18, y, on ? TEXT : ACCENT, true);
         else if (i == TO_SETTINGS || i == TO_SAVE || i == TO_LOAD) text(BIG, "→", X1 - 18, y, ACCENT, true);
     }
     const int top = Y1 - 66;
     fill(X0 + 10, top, X1 - 10, top + 1, LINE);
-    char help[240]; snprintf(help, sizeof help, "%s%s", in_settings ? settings_help() : *notice || slots ? slot_help() : main_help[cursor], in_settings && !in_buttons && cursor < SETTINGS && settings[cursor].restart ? " Requires a restart." : "");
+    char help[240]; snprintf(help, sizeof help, "%s%s", in_settings ? settings_help() : *notice || slots ? slot_help() : main_help[cursor], in_settings && !in_buttons && cursor < buttons_at && settings[cursor].restart ? " Requires a restart." : "");
     char *line = help;
     for (int n = 0; n < 2 && *line; n++) {     // two lines, broken between words
         char *cut = line + strlen(line), was = 0;
@@ -274,6 +290,7 @@ static void slot_use(void) {
 }
 bool menu_key(u32 code, bool down) {
     static bool l3, zr;
+    if (code == K_PAUSE) { if (down && !open_now) menu_open(); return true; }   // the app went to the background
     if (code == K_L3) l3 = down;
     if (code == K_ZR) zr = down;
     if (!open_now) return down && (code == K_FN || code == K_HOME || (l3 && zr)) && menu_open();
@@ -284,9 +301,9 @@ bool menu_key(u32 code, bool down) {
     else if (asks) button_use(code);
     else if (code == K_UP || code == K_DOWN) { cursor = (cursor + (code == K_UP ? rows - 1 : 1)) % rows; sure = false; }
     else if (code == K_FN || code == K_HOME) { menu_close(); return true; }
-    else if (code == K_B) { if (sure) sure = false; else if (in_buttons) { in_buttons = false; cursor = BUTTONS; } else if (in_settings) { in_settings = false; cursor = TO_SETTINGS; } else if (slots) { cursor = slots == SAVE ? TO_SAVE : TO_LOAD; slots = 0; } else { menu_close(); return true; } }
+    else if (code == K_B) { if (sure) sure = false; else if (in_buttons) { in_buttons = false; cursor = buttons_at; } else if (in_settings) { in_settings = false; cursor = TO_SETTINGS; } else if (slots) { cursor = slots == SAVE ? TO_SAVE : TO_LOAD; slots = 0; } else { menu_close(); return true; } }
     else if (in_buttons) button_use(code);
-    else if (in_settings && cursor == BUTTONS) { if (code != K_A && code != K_RIGHT) return true; in_buttons = true; cursor = 0; }
+    else if (in_settings && cursor == buttons_at) { if (code != K_A && code != K_RIGHT) return true; in_buttons = true; cursor = 0; }
     else if (in_settings) { if (code == K_LEFT) change(-1); else if (code == K_RIGHT || code == K_A) change(1); else return true; }
     else if (code != K_A) return true;
     else if (slots) slot_use();
@@ -300,20 +317,82 @@ bool menu_key(u32 code, bool down) {
     return true;
 }
 
-// --- the frame rate in the corner ---
+// --- the bottom corners ---
 
-static void *counter(void *unused) {
-    (void)unused; extern u32 screen_frames(void);
-    enum { CW = 34, CH = 20 }; static u32 pixels[2][CW * CH]; bool on = false;
-    for (u32 was = screen_frames(), k = 0;; k ^= 1) {
+// As Pocket Native has them (Status in menu.rs): the frame rate and the temperature at the right, the battery and the
+// time at the left, for a screen of 640x480.
+#ifdef __ANDROID__
+int app_battery(void);                         // android/app.c: a thousand times the percentage plus tenths of a degree, or -1
+#endif
+static int number_in(const char *path) { FILE *f = fopen(path, "r"); int n = -1; if (f) { if (fscanf(f, "%d", &n) != 1) n = -1; fclose(f); } return n; }
+static int battery_level(void) {
+#ifdef __ANDROID__
+    const int b = app_battery(); return b < 0 ? -1 : b / 1000;
+#endif
+    static char path[300]; static bool looked;
+    if (!looked) {                             // named another way on some handhelds
+        looked = true; DIR *d = opendir("/sys/class/power_supply");
+        for (struct dirent *e; d && !*path && (e = readdir(d));) {
+            char s[16] = ""; snprintf(path, sizeof path, "/sys/class/power_supply/%.200s/type", e->d_name);
+            FILE *f = fopen(path, "r"); if (f) { if (fscanf(f, "%15s", s) != 1) *s = 0; fclose(f); }
+            if (strcmp(s, "Battery")) *path = 0; else snprintf(path, sizeof path, "/sys/class/power_supply/%.200s/capacity", e->d_name);
+        }
+        if (d) closedir(d);
+    }
+    return *path ? number_in(path) : -1;
+}
+static int temperature(void) {                 // the chip's; apps on Android only get the battery's
+#ifdef __ANDROID__
+    const int b = app_battery(); return b < 0 ? -1 : b % 1000 / 10;
+#endif
+    const int n = number_in("/sys/class/thermal/thermal_zone0/temp"); return n < 0 ? -1 : n / 1000;
+}
+enum { SW = 320, SH = 24, BACKING = 160 };
+// White on see-through black; the colors are already multiplied by how much is seen.
+static void status_text(u32 *to, u32 width, const char *s, int x, u32 color) { text_on(to, (int)width, SH, BIG, s, x, 3, color); }
+static void status_box(u32 *to, u32 width, float x0, float y0, float x1, float y1, u32 color) {
+    const u32 c = 255u << 24 | (color & 255) << 16 | (color & 0xff00) | color >> 16;
+    for (u32 y = (u32)y0; y < SH && (float)y < y1; y++) for (u32 x = (u32)x0; x < width && (float)x < x1; x++) to[y * width + x] = c;
+}
+static void *status(void *unused) {
+    (void)unused; extern u32 screen_frames(void), screen_between(void), game_steps;
+    static u32 pixels[2][2][SW * SH]; char was_said[2][64] = {"", ""}; u32 turn[2] = {0, 0};
+    double since = lag_clock();
+    for (u32 was = screen_frames(), made = screen_between(), steps = game_steps;;) {
         usleep(1000000);
-        const u32 now = screen_frames(), n = now - was; was = now;
-        if (open_now || (!on && !setting_on("SHOW_FPS"))) continue;
-        on = setting_on("SHOW_FPS");
-        char s[8]; snprintf(s, sizeof s, "%u", n);
-        for (u32 i = 0; i < CW * CH; i++) pixels[k][i] = 255u << 24;
-        text_on(pixels[k], CW, CH, BIG, s, (CW - measure(BIG, s)) / 2, 2, TEXT);
-        screen_corner(on ? pixels[k] : NULL, CW, CH);
+        const double now = lag_clock(), s = (now - since) / 1000; since = now;
+        const u32 f = screen_frames(), m = screen_between(), g = game_steps;
+        const int fps = (int)((f - was) / s + 0.5), all = (int)((f - was + m - made) / s + 0.5), speed = (int)((g - steps) / s / 0.5994 + 0.5);
+        was = f; made = m; steps = g;
+        if (open_now) continue;
+        char said[2][64] = {"", ""}; int level = -1;
+        if (setting_on("SHOW_FPS")) {
+            char *p = said[0] + sprintf(said[0], setting_on("INTERPOLATE") ? "%d/%d fps" : "%d fps", fps, all);
+            if (speed < 97 || speed > 103) sprintf(p, " · %d%%", speed);
+        }
+        const int warm = setting_on("SHOW_TEMPERATURE") ? temperature() : -1;
+        if (warm >= 0) sprintf(said[0] + strlen(said[0]), "%s%d°C", *said[0] ? " · " : "", warm);
+        if (setting_on("SHOW_BATTERY") && (level = battery_level()) >= 0) sprintf(said[1], "%d%%", level);
+        if (setting_on("SHOW_CLOCK")) {
+            const time_t t = time(NULL); struct tm at; localtime_r(&t, &at);
+            sprintf(said[1] + strlen(said[1]), "%s%d:%02d %s", *said[1] ? "   " : "", (at.tm_hour + 11) % 12 + 1, at.tm_min, at.tm_hour < 12 ? "AM" : "PM");
+        }
+        for (int i = 0; i < 2; i++) {
+            if (!strcmp(said[i], was_said[i])) continue;
+            strcpy(was_said[i], said[i]);
+            if (!*said[i]) { screen_corner(i, NULL, 0, 0); continue; }
+            u32 *to = pixels[i][turn[i] ^= 1]; const int x = level >= 0 && i ? 36 : 6;
+            const u32 width = (u32)(x + measure(BIG, said[i]) + 6) < SW ? (u32)(x + measure(BIG, said[i]) + 6) : SW;
+            for (u32 k = 0; k < width * SH; k++) to[k] = (u32)BACKING << 24;
+            if (x > 6) {
+                const u32 c = level <= 15 ? WARNING : TEXT;
+                status_box(to, width, 6, 7, 28, 18, c);
+                for (u32 y = 9; y < 16; y++) for (u32 k = 8; k < 26; k++) to[y * width + k] = (u32)BACKING << 24;
+                status_box(to, width, 28, 10, 30, 14, c); status_box(to, width, 9, 10, 9 + 16.f * (float)(level > 100 ? 100 : level) / 100, 15, c);
+            }
+            status_text(to, width, said[i], x, TEXT);
+            screen_corner(i, to, width, SH);
+        }
     }
     return NULL;
 }
@@ -322,7 +401,10 @@ void settings_load(const char *image, const char *save) {
     font_load(image);
     snprintf(file, sizeof file, "%s/settings.txt", save);
     for (int i = 0; i < SLOTS; i++) snprintf(slot_file[i], sizeof slot_file[i], "%s/slot%d.state", save, i + 1);
-    screen_fit();
+    screen_fit(); if (panel_two || getenv("BOTTOM")) buttons_at = SETTINGS;
+#ifdef __ANDROID__
+    if (buttons_at == SETTINGS) buttons_at = SETTINGS - 2;   // Android fits the picture, and the screens stay as they are
+#endif
     // the cap's name when there were only 60 and 30
     if (getenv("HALF_RATE") && !getenv("FRAME_CAP")) setenv("FRAME_CAP", setting_on("HALF_RATE") ? "30" : "60", 1);
     for (int i = 0; i < SETTINGS; i++) {       // what the start script says, else the usual
@@ -342,6 +424,6 @@ void settings_load(const char *image, const char *save) {
     }
     if (f) fclose(f);
     screen_shape();
-    pthread_t t; if (atlas && !pthread_create(&t, NULL, counter, NULL)) pthread_detach(t);
+    pthread_t t; if (atlas && !pthread_create(&t, NULL, status, NULL)) pthread_detach(t);
 }
 void menu_words(char **argv) { start_words = argv; }

@@ -1,9 +1,12 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! MK8 Redux's kit in a window, Pocket Native's with this game: Mario Kart 8
 //! dropped on it or picked, set up for your handheld in a folder of your
 //! choice with its progress shown, and the kit updated.
 
 mod game;
 mod jobs;
+#[cfg(windows)]
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -15,6 +18,16 @@ use jobs::{Job, Kind, Wanted};
 const WARNING: egui::Color32 = egui::Color32::from_rgb(230, 150, 60);
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if let (Some(flag), Some(kit)) = (std::env::args_os().nth(1), std::env::args_os().nth(2)) {
+        if flag == "--update" {
+            if let Err(problem) = update::update(Path::new(&kit)) {
+                println!("== failed {problem}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+    }
     let (kit, problem) = match jobs::kit_root() {
         Ok(kit) => (kit, None),
         Err(problem) => (PathBuf::new(), Some(problem)),
@@ -24,6 +37,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     // winit takes no dropped files on Wayland: X11 where there is one
+    #[cfg(target_os = "linux")]
     let options = match std::env::var_os("DISPLAY").filter(|display| !display.is_empty()) {
         Some(_) => eframe::NativeOptions { event_loop_builder: Some(Box::new(|builder| _ = winit::platform::x11::EventLoopBuilderExtX11::with_x11(builder))), ..options },
         None => options,
@@ -83,7 +97,7 @@ impl App {
         let checking = kit.clone();
         std::thread::spawn(move || drop(send.send(jobs::newer_version(&checking))));
         let mut app = App { saved: Saved::load(&kit), kit, game: None, job: None, show_log: false, newer: Some(newer), update: None, message: problem, picking: None };
-        if app.message.is_none() && !app.kit.join("bin").join("pc").join("first-start").is_file() {
+        if app.message.is_none() && !jobs::program(&app.kit).is_file() {
             app.message = Some("No MK8 Redux kit around this program: put it in the kit's folder, beside its bin folder.".into());
         }
         app.game = app.saved.game.as_deref().and_then(game::detect);
@@ -167,6 +181,11 @@ impl eframe::App for App {
             job.poll();
             if job.finished == Some(true) && job.kind == Kind::Update {
                 self.update = Some(Ok(None));
+                // the script does this itself
+                if cfg!(windows) && self.game.is_some() {
+                    self.job = None;
+                    self.start(Kind::Build);
+                }
             }
         }
         if self.running() || self.newer.is_some() {
@@ -283,5 +302,5 @@ fn progress(ui: &mut egui::Ui, job: &Job, show_log: &mut bool) {
 
 /// shows a folder in the system's file manager.
 fn open(folder: &Path) {
-    let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+    let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(folder).spawn();
 }

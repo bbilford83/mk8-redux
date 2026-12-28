@@ -5,6 +5,8 @@
 typedef GLuint Name, Linked;
 #include <time.h>
 static double clock_ms(void) { return 0; }
+#include <stdbool.h>
+bool setting_on(const char *name);
 #include "guest_gpu.h"
 
 enum { SCRATCH = 47 };                         // the texture unit for loading; ES 3.1 has at least 48
@@ -49,7 +51,9 @@ static GLuint compile(GLenum stage, const char *text) {
     return s;
 }
 static void shaders_look(void) {}               // here a program is always waited for
+static GLint targets_most = 8;                 // Arm's own driver for the G31 has 4: what goes to further ones isn't kept
 static bool program_link(Program *p) {
+    for (int i = targets_most; i < 8; i++) { char out[24]; char *at = strstr(p->pixel.text, (sprintf(out, "layout(location=%d) out", i), out)); if (at) memset(at, ' ', strlen(out)); }
     GLuint v = compile(GL_VERTEX_SHADER, p->vertex.text), f = compile(GL_FRAGMENT_SHADER, p->pixel.text);
     p->name = glCreateProgram();
     glAttachShader(p->name, v); glAttachShader(p->name, f); glLinkProgram(p->name);
@@ -151,7 +155,8 @@ static void array_get(const Combination *k) {
     if (a->used == frame) return;
     a->used = frame;
     for (GLuint i = 0; i < l->n; i++) {
-        Vertices *v = a->from[i] ? vertices_get(a->from[i]->at, a->from[i]->size, a->from[i]->swap, a->from[i]->size) : NULL;
+        const Buffer *b = &S.attributes[l->a[i].buffer];   // from[i] itself may be freed by now
+        const Vertices *v = a->from[i] ? vertices_get(b->at, b->size, l->a[i].swap, b->size) : NULL;
         if (v && v->place.buffer == a->place[i].buffer && v->place.offset == a->place[i].offset) continue;
         if (attribute_bind(i, &l->a[i], &a->from[i])) a->place[i] = a->from[i]->place;
     }
@@ -192,7 +197,7 @@ static void framebuffer_get(const Target t[9]) {
     memcpy(f->t, t, sizeof f->t); f->next = *head; *head = f;
     glGenFramebuffers(1, &f->name); glBindFramebuffer(GL_FRAMEBUFFER, frame_bound = f->name);
     GLenum buffers[8]; int n = 1;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < targets_most; i++) {
         buffers[i] = t[i].image ? GL_COLOR_ATTACHMENT0 + (GLenum)i : GL_NONE;
         if (t[i].image) { attach(buffers[i], t[i].image, t[i].level, t[i].layer); n = i + 1; }
     }
@@ -280,7 +285,7 @@ static void textures_bind(const Program *p) {
 }
 
 static void state_set(void) {
-    float k = view.k; u32 width = view.width, height = view.height;
+    const float k = view.k, ky = view.ky; u32 width = view.width, height = view.height;
     static const GLenum tests[] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
     static const GLenum ops[] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
     static const GLenum factors[32] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA,
@@ -289,12 +294,12 @@ static void state_set(void) {
     static const GLenum combine[] = {GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_MIN, GL_MAX, GL_FUNC_REVERSE_SUBTRACT, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD};
     if (changed & VIEW) {
     // Rows run down in our targets too, since the shaders turn y around.
-    float h = S.viewport[3] * k, y = S.viewport[1] * k;
+    float h = S.viewport[3] * ky, y = S.viewport[1] * ky;
     glViewport((GLint)(S.viewport[0] * k), (GLint)y, (GLsizei)(S.viewport[2] * k + 0.5f), (GLsizei)(h + 0.5f));
     glDepthRangef(S.viewport[4], S.viewport[5]);
-    u32 sw = (u32)((float)S.scissor[2] * k + 0.5f), sh = (u32)((float)S.scissor[3] * k + 0.5f);
+    u32 sw = (u32)((float)S.scissor[2] * k + 0.5f), sh = (u32)((float)S.scissor[3] * ky + 0.5f);
     glEnable(GL_SCISSOR_TEST);
-    glScissor((GLint)((float)S.scissor[0] * k), (GLint)((float)S.scissor[1] * k), (GLsizei)(sw > width ? width : sw), (GLsizei)(sh > height ? height : sh));
+    glScissor((GLint)((float)S.scissor[0] * k), (GLint)((float)S.scissor[1] * ky), (GLsizei)(sw > width ? width : sw), (GLsizei)(sh > height ? height : sh));
     }
     if (changed & DEPTH) {
     u32 d = S.depth_control;
@@ -343,7 +348,7 @@ static void draw_now(const Combination *k, const Indices *i, u32 mode, u32 base,
     textures_bind(p);
     if (changed & (VIEW | DEPTH | POLYGON | BLEND)) state_set();
     if (changed & OURS) {
-        const struct { float view[4], depth[4], alpha, pad[3]; } ours = {{1 / view.k, 1 / view.k, 0, 0}, {1, 0, 0, 0}, S.alpha, {0}};
+        const struct { float view[4], depth[4], alpha, pad[3]; } ours = {{1 / view.k, 1 / view.ky, 0, 0}, {1, 0, 0, 0}, S.alpha, {0}};
         glBindBufferRange(GL_UNIFORM_BUFFER, 0, ring, uniform_copy((const u32 *)&ours, sizeof ours, sizeof ours, false), sizeof ours);
     }
     for (int stage = 0; stage < 2; stage++) {
@@ -410,12 +415,20 @@ bool picture_save(const char *path, const u32 *p, u32 width, u32 height) {
     for (u32 i = 0; i < width * height; i++) { u8 rgb[3] = {value[p[i] & 1023], value[p[i] >> 10 & 1023], value[p[i] >> 20 & 1023]}; fwrite(rgb, 3, 1, o); }
     return !fclose(o);
 }
-// The program that puts the picture on the window, for either kind of TV.
-static GLuint window_program(void) {
-    static GLuint made[2];
-    if (made[tv_srgb]) return made[tv_srgb];
+// Pictures of our own, with the screen's values: the menu's, which takes the game's place, and what lies over its corners.
+static Image menu; static struct { const u32 *pixels; u32 width, height; bool fresh; GLuint name; } in_corner[2];
+static void own_picture(GLuint *name, const u32 *pixels, u32 width, u32 height) {
+    if (!*name) glGenTextures(1, name);
+    glActiveTexture(GL_TEXTURE0 + SCRATCH); glBindTexture(GL_TEXTURE_2D, *name); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+// The program that puts a picture on the window: the game's for either kind of TV, or our own.
+static GLuint window_program(bool own) {
+    static GLuint both[3]; GLuint *const made = own ? &both[2] : &both[tv_srgb];
+    if (*made) return *made;
     const char *text[2] = {"#version 310 es\nout highp vec2 at; void main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0; at = vec2(p.x, 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }",
-        tv_srgb ? "#version 310 es\nprecision highp float; in vec2 at; out vec4 o; uniform sampler2D s; void main() { vec3 c = clamp(texture(s, at).rgb, 0.0, 1.0); o = vec4(mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThan(c, vec3(0.0031308))), 1.0); }"
+        own ? "#version 310 es\nprecision highp float; in vec2 at; out vec4 o; uniform sampler2D s; void main() { o = texture(s, at); }"
+            : tv_srgb ? "#version 310 es\nprecision highp float; in vec2 at; out vec4 o; uniform sampler2D s; void main() { vec3 c = clamp(texture(s, at).rgb, 0.0, 1.0); o = vec4(mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThan(c, vec3(0.0031308))), 1.0); }"
                 : "#version 310 es\nprecision highp float; in vec2 at; out vec4 o; uniform sampler2D s; void main() { o = vec4(texture(s, at).rgb, 1.0); }"};
     GLuint p = glCreateProgram();
     for (int i = 0; i < 2; i++) { GLuint s = compile(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER, text[i]); glAttachShader(p, s); glDeleteShader(s); }
@@ -423,7 +436,10 @@ static GLuint window_program(void) {
     GLint good; glGetProgramiv(p, GL_LINK_STATUS, &good);
     if (!good) { char log[512] = ""; glGetProgramInfoLog(p, sizeof log, NULL, log); fprintf(stderr, "render: the window's program: %s\n", log); exit(1); }
     glProgramUniform1i(p, glGetUniformLocation(p, "s"), SCRATCH);
-    return made[tv_srgb] = p;
+    return *made = p;
+}
+static void window_part(GLuint picture, bool own, int x, int y, int w, int h) {
+    glBindTexture(GL_TEXTURE_2D, picture); glViewport(x, y, w, h); glUseProgram(window_program(own)); glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 static void gl_show(int width, int height) {
     if (!width) {
@@ -438,15 +454,22 @@ static void gl_show(int width, int height) {
     glDisable(GL_SCISSOR_TEST); glColorMask(1, 1, 1, 1);
     glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     if (!screen) return;
-    int w = height * 16 / 9 < width ? height * 16 / 9 : width, h = w * 9 / 16, x = (width - w) / 2, y = (height - h) / 2;
+    const int high = width * (int)screen->height / (int)screen->width, h = high < height ? high : height, w = high < height ? width : height * (int)screen->width / (int)screen->height, x = (width - w) / 2, y = (height - h) / 2;
     static GLuint array, sampler;
     if (!array) { glGenVertexArrays(1, &array); glGenSamplers(1, &sampler); glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
     GLint was; glGetIntegerv(GL_CURRENT_PROGRAM, &was);
-    glActiveTexture(GL_TEXTURE0 + SCRATCH); glBindTexture(GL_TEXTURE_2D, screen->name); glBindSampler(SCRATCH, sampler);
+    glActiveTexture(GL_TEXTURE0 + SCRATCH); glBindSampler(SCRATCH, sampler);
     glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND);
     changed |= DEPTH | POLYGON | VERTICES;
-    array_bind(array); glViewport(x, y, w, h);
-    glUseProgram(window_program()); glDrawArrays(GL_TRIANGLES, 0, 3);
+    array_bind(array); window_part(screen->name, screen == &menu, x, y, w, h);
+    glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); glBlendEquation(GL_FUNC_ADD);
+    const float s = fminf((float)width / 640, (float)height / 480); const int off = (int)(8 * s + 0.5f);
+    for (int i = 0; i < 2; i++) if (in_corner[i].pixels && screen != &menu) {
+        const int cw = (int)((float)in_corner[i].width * s + 0.5f), ch = (int)((float)in_corner[i].height * s + 0.5f);
+        if (cw + off > w || ch + off > h) continue;
+        if (in_corner[i].fresh) { in_corner[i].fresh = false; own_picture(&in_corner[i].name, in_corner[i].pixels, in_corner[i].width, in_corner[i].height); }
+        window_part(in_corner[i].name, true, i ? x + off : x + w - cw - off, y + off, cw, ch);
+    }
     glUseProgram((GLuint)was); glBindSampler(SCRATCH, 0);
 }
 
@@ -456,7 +479,11 @@ static u32 *gl_read(u32 *width, u32 *height) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, screen->name, 0);
     u32 *p = malloc(screen->width * screen->height * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, (GLsizei)screen->width, (GLsizei)screen->height, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, p);
+    glReadPixels(0, 0, (GLsizei)screen->width, (GLsizei)screen->height, GL_RGBA, screen == &menu ? GL_UNSIGNED_BYTE : GL_UNSIGNED_INT_2_10_10_10_REV, p);
+    if (screen == &menu) {                     // from the screen's values back to the game's 10 bits
+        u32 ten[256]; for (u32 v = 0, i = 0; i < 256; i++) { while (v < 1023 && picture_value(v) < i) v++; ten[i] = v; }
+        for (u32 i = 0; i < screen->width * screen->height; i++) p[i] = ten[p[i] & 255] | ten[p[i] >> 8 & 255] << 10 | ten[p[i] >> 16 & 255] << 20 | 3u << 30;
+    }
     glDeleteFramebuffers(1, &f); frame_bound = 0; changed |= TARGETS;
     *width = screen->width; *height = screen->height;
     return p;
@@ -482,16 +509,24 @@ static void gl_keep(void) {
     glDeleteFramebuffers(1, &b);
 }
 static void gl_finish(void) { glFinish(); }
+static void gl_picture(const u32 *pixels, u32 width, u32 height) {   // stays the screen until the game's next
+    if (screen) { own_picture(&menu.name, pixels, width, height); menu.width = width; menu.height = height; screen = &menu; }
+}
+static void gl_corner(int left, const u32 *pixels, u32 width, u32 height) { in_corner[left].pixels = pixels; in_corner[left].width = width; in_corner[left].height = height; in_corner[left].fresh = true; }
+static void gl_settings(void) {
+    lights_every = getenv("LIGHTS_EVERY") ? at_least((u32)atoi(getenv("LIGHTS_EVERY")), 1) : 1;
+    shadows = getenv("SHADOWS") ? (u32)atoi(getenv("SHADOWS")) : 2; glow = !getenv("GLOW") || setting_on("GLOW");
+    glow_every = getenv("GLOW_EVERY") ? at_least((u32)atoi(getenv("GLOW_EVERY")), 1) : 1; spots = !getenv("SPOTS") || setting_on("SPOTS");
+}
 
 static const char *gl_init(u8 *memory, float size) {
-    if (getenv("TALL")) { fprintf(stderr, "render: no taller view with OpenGL\n"); unsetenv("TALL"); }
     state_init(memory, size);
     glGenFramebuffers(1, &framebuffer); glGenFramebuffers(2, copies); glGenSamplers(32, samplers);
     const char *have = (const char *)glGetString(GL_EXTENSIONS);
     have_blocks = strstr(have, "GL_EXT_texture_compression_s3tc") && !getenv("NO_BLOCKS"); have_rgtc = strstr(have, "GL_EXT_texture_compression_rgtc") && !getenv("NO_BLOCKS");
     have_float_filter = strstr(have, "GL_OES_texture_float_linear");
     for (GLuint i = 0; i < 32; i++) glBindSampler(i, samplers[i]);
-    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &uniform_align);
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &uniform_align); glGetIntegerv(GL_MAX_DRAW_BUFFERS, &targets_most); if (targets_most > 8) targets_most = 8;
     glGenBuffers(1, &ring); glBindBuffer(GL_UNIFORM_BUFFER, ring);
     PFNGLBUFFERSTORAGEEXTPROC storage = strstr(have, "GL_EXT_buffer_storage") ? (PFNGLBUFFERSTORAGEEXTPROC)eglGetProcAddress("glBufferStorageEXT") : NULL;
     if (storage) {
@@ -507,4 +542,4 @@ static const char *gl_init(u8 *memory, float size) {
     snprintf(name, sizeof name, "%s, %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
     return name;
 }
-const Renderer render_gl = {gl_init, render_command, gl_show, gl_read, gl_keep, gl_finish, render_stats, NULL, NULL, NULL};
+const Renderer render_gl = {gl_init, render_command, gl_show, gl_read, gl_keep, gl_finish, render_stats, gl_picture, gl_settings, gl_corner, NULL, NULL};

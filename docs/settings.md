@@ -28,10 +28,15 @@ What you change is kept in `saves/settings.txt` and goes before the values in
 | **Racers** | **12**, 10, 8, 6, 4 | Number of karts. Applies from the next race |
 | **Volume** | **100 %** to Off | Game volume |
 | **Show FPS** | On, **Off** | Shows the frame rate |
+| **Show temperature** | On, **Off** | Shows the temperature |
+| **Show battery** | On, **Off** | Shows the battery level |
+| **Show clock** | On, **Off** | Shows the time |
+| **Bottom screen** | GamePad, **Off** | Shows the GamePad's screen on the RG DS's bottom screen, with touch. Slightly lower performance. Requires a restart |
+| **Layout** | **Standard**, Swapped | Swapped shows the game on the bottom screen. Requires a restart |
 | **Controls** | | Button mapping, see below |
 
-Bold is the default on the RG DS. The R36S, and anything else with 1 GB of
-memory, starts with **Textures**, **Lighting** and **Distant kart AI** on Low, **Shadows**, **Dynamic lights**,
+**Bottom screen** and **Layout** are only there with two screens. Bold is the default on the RG DS, on
+Android some start higher. The R36S, and anything else with 1 GB of memory, starts with **Textures**, **Lighting** and **Distant kart AI** on Low, **Shadows**, **Dynamic lights**,
 **Bloom** and **Crowd** off, and **Frame skip** on.
 
 If a track is too slow, try **Racers** first. With my RG DS slowed down on purpose,

@@ -301,7 +301,8 @@ FN(f_029d0e30) { (void)c; (void)m; }
 // sead::PerspectiveProjection's and OrthoProjection's matrices. TALL=1.3333
 // shows more above and below on a 4:3 screen: the TV's pictures are made that
 // much higher (guest_gpu.h) and what fills them sees that much more.
-static float taller(void) { static float k; if (!k) k = getenv("TALL") ? (float)atof(getenv("TALL")) : 1; return k; }
+static __thread bool for_pad;                  // the GamePad's own screen is being laid out or drawn: that stays 16:9
+static float taller(void) { static float k; if (!k) k = getenv("TALL") ? (float)atof(getenv("TALL")) : 1; return for_pad ? 1 : k; }
 static float real_at(const u8 *m, u32 a) { union { u32 u; float f; } v = {L32(a)}; return v.f; }
 static void real_to(u8 *m, u32 a, float f) { union { float f; u32 u; } v = {f}; S32(a, v.u); }
 FN(f_02677aa8) {                               // 168: the tangent of half the height, 172: the aspect
@@ -320,7 +321,8 @@ FN(f_026b5440) {
 }
 FN(f_02677edc) {                               // 156 to 168: top, bottom, left, right
     const u32 p = R(3); const float k = taller(), top = real_at(m, p + 156), bottom = real_at(m, p + 160), wide = fabsf(real_at(m, p + 168) - real_at(m, p + 164)), high = fabsf(top - bottom);
-    const bool tv = k != 1 && high > 0 && wide / high > 1.7f && wide / high < 1.8f;
+    const bool copy = wide > 853 && wide < 855;   // the TV's picture on the GamePad, 854x480
+    const bool tv = k != 1 && !copy && high > 0 && wide / high > 1.7f && wide / high < 1.8f;
     if (tv) { const float mid = (top + bottom) / 2, half = (top - bottom) / 2 * k; real_to(m, p + 156, mid + half); real_to(m, p + 160, mid - half); }
     o_02677edc(c, m);
     if (tv) { real_to(m, p + 156, top); real_to(m, p + 160, bottom); }
@@ -333,10 +335,11 @@ FN(f_02677edc) {                               // 156 to 168: top, bottom, left,
 static bool named(const u8 *m, u32 pane, const char *name) { return pane && !strcmp(STR(pane + 128), name); }
 static void backdrop(Ctx *c, u8 *m, Fn *draw) {
     const u32 p = R(3); const float k = taller(), wide = real_at(m, p + 60) * fabsf(real_at(m, p + 72)), high = real_at(m, p + 64) * fabsf(real_at(m, p + 92)), y = real_at(m, p + 100);
-    if (k == 1 || high < 700 || fabsf(y) > 40 || strstr(STR(p + 128), "Logo")) { draw(c, m); return; }
+    const bool shade = named(m, p, "P_Border_T");   // the menus': 600 high, from the top edge to P_Border_B, which moves to the bottom one
+    if (k == 1 || (!shade && (high < 700 || fabsf(y) > 40)) || strstr(STR(p + 128), "Logo")) { draw(c, m); return; }
     u32 was[8]; memcpy(was, m + p + 72, 32);
-    const bool picture = wide < 1270 && !strncmp(STR(p + 128), "P_", 2);   // a figure: it keeps its shape
-    for (u32 i = 0; i < 4; i++) { if (picture && i < 3) real_to(m, p + 72 + 4 * i, real_at(m, p + 72 + 4 * i) * k); real_to(m, p + 88 + 4 * i, real_at(m, p + 88 + 4 * i) * k); }
+    const bool picture = k > 1.5f || (wide < 1270 && !strncmp(STR(p + 128), "P_", 2));   // keeps its shape: a figure, and on a square screen everything, with the sides cut off
+    for (u32 i = 0; i < 4; i++) { if (picture && i < 3) real_to(m, p + 72 + 4 * i, real_at(m, p + 72 + 4 * i) * k); if (i < 3 || !shade) real_to(m, p + 88 + 4 * i, real_at(m, p + 88 + 4 * i) * (shade ? 1 + (k - 1) * 720 / high : k)); }
     draw(c, m);
     memcpy(m + p + 72, was, 32);
 }
@@ -390,7 +393,28 @@ static bool only_looks_on(const char *name) {
     for (u32 i = 0; i < sizeof those / sizeof *those; i++) if (!strncmp(name, those[i], strlen(those[i]))) return true;
     return false;
 }
+// What the "Crowd" setting leaves out: only to look at, and many small draws each.
+bool only_background(const char *name) {
+    static const char *const names[] = {"FcGallery", "FcClown", "CmnGroupAndience", "CmnGroupToad", "CmnToad", "CmnYoshi", "CmnHeyho", "CmnNokonoko", "PitToad", "PitToadW", "PitToadWro", "SnorkelToad", "SpaceToad", "RelayCar", "JugemObj"};
+    for (u32 i = 0; *name && i < sizeof names / sizeof *names; i++) if (!strcmp(name, names[i])) return true;
+    return false;
+}
+// Whether a model is one of those, by the name of the file it's in, found by looking back for its header. Lakitu isn't:
+// he carries karts. Several threads ask; how far back the header is stays known, and is checked each time.
+static bool crowd_model(u8 *m, u32 at) {
+    static u64 known[1 << 10];                             // model << 32 | how far back, 1 without a header
+    if (at < 0x10000000u || at >= 0x50000000u || L32(at) != 0x464d444cu) return false;
+    u64 *k = &known[at * 2654435761u >> 22], was = __atomic_load_n(k, __ATOMIC_RELAXED); u32 back = (u32)was, h = at - back;
+    if (was >> 32 != at || (back != 1 && (L32(h) != 0x46524553u || L32(h + 12) <= back))) {
+        h = at & ~255u; for (u32 i = 0; i < 24576 && h > 0x10000000u && L32(h) != 0x46524553u; i++) h -= 256;
+        back = L32(h) == 0x46524553u && L32(h + 12) > at - h ? at - h : 1;
+        __atomic_store_n(k, (u64)at << 32 | back, __ATOMIC_RELAXED);
+    }
+    if (back == 1) return false;
+    const char *name = STR(h + 0x14 + L32(h + 0x14)); return strcmp(name, "JugemObj") && only_background(name);
+}
 FN(f_02729eb4) {
+    if (!background && crowd_model(m, L32(R(3) + 108))) return;   // not got ready is not seen, so it isn't recorded either
     static int on = -1, say; if (on < 0) { say = getenv("WAITS") != NULL; on = getenv("CROWD") ? atoi(getenv("CROWD")) : 0; }
     static struct { u32 at, file, done; bool looks_on; } seen[1 << 12]; static uint32_t all, left;
     if (!on) { o_02729eb4(c, m); return; }
@@ -585,13 +609,17 @@ FN(f_02739678) {
 // The panels of a layer (r4), recorded by a worker. 8 and 9 are the GamePad's own screen, in menus and races
 // alike (the map, who is where). Nobody sees it, and guest_gpu.h leaves its draws out: 190 a picture that needn't be recorded.
 enum { PAD_LAYERS = 1 << 8 | 1 << 9 };
-static bool pad_screen(void) { static int all = -1; if (all < 0) all = getenv("PAD_SCREEN") != NULL; return all; }   // TEST: as the game does it
-FN(f_0249d4e4) { if (pad_screen() || R(4) > 31 || !(1u << R(4) & PAD_LAYERS)) o_0249d4e4(c, m); }
+static bool pad_screen(void) { static int all = -1; if (all < 0) all = getenv("PAD_SCREEN") || setting_on("BOTTOM"); return all; }   // TEST: as the game does it
+FN(f_0249d4e4) {
+    const bool pad = R(4) < 32 && 1u << R(4) & PAD_LAYERS; if (pad && !pad_screen()) return;
+    for_pad = pad; o_0249d4e4(c, m); for_pad = false;
+}
 // Works out where a panel's parts are (12: it says itself which layers it is on, or else 16: a bit for each).
 // Its animations have run by then, so the game sees them end all the same.
 FN(f_024952f8) {
     const u32 p = R(3), layers = L32(p + 16);
-    if (pad_screen() || L32(p + 12) || !layers || layers & ~PAD_LAYERS) o_024952f8(c, m);
+    const bool pad = !L32(p + 12) && layers && !(layers & ~PAD_LAYERS); if (pad && !pad_screen()) return;
+    for_pad = pad; o_024952f8(c, m); for_pad = false;
 }
 
 // The settings of the next race become the current ones: 12 places of 28 bytes from 28 on, one a kart: body, tires,

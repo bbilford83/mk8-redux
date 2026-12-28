@@ -32,7 +32,7 @@ back() {
     [ -z "$es" ] || kill -CONT $es
 }
 trap back EXIT; trap 'exit 1' INT TERM HUP
-es=$(pgrep -f '^/usr/bin/emulationstation/emulationstation( |$)')
+es=$(pgrep -f '^/usr/bin/emulationstation/emulationstation( |$)' 2>/dev/null)
 [ -z "$es" ] || kill -STOP $es
 # ROCKNIX: sway has the panels. Switching the console away from it has seatd take them from it for the game.
 if systemctl is-active -q sway.service 2>/dev/null && command -v chvt > /dev/null; then

@@ -9,3 +9,7 @@ ZIG_URL=https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
 ZIG_SHA256=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
 GLSLANG_URL=https://github.com/KhronosGroup/glslang.git
 GLSLANG_COMMIT=1062752a891c95b2bfeed9e356562d88f9df84ac
+SPIRV_TOOLS_URL=https://github.com/KhronosGroup/SPIRV-Tools.git
+SPIRV_TOOLS_COMMIT=d7ca4efbbe36709fc49e1a102cdbe1d970d5eb7e
+SPIRV_HEADERS_URL=https://github.com/KhronosGroup/SPIRV-Headers.git
+SPIRV_HEADERS_COMMIT=496543121ce6419f23d6fa5d7194ba66c36212d2

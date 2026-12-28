@@ -9,6 +9,7 @@
 #include "screen.h"
 #include "gx2.h"
 #include "render.h"
+#include "pager.h"
 #ifndef __ANDROID__
 #include <SDL2/SDL.h>
 #endif
@@ -24,7 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { SIZE = 1 << 22, ASK = 0xfff0 };         // words; ASK: a command of our own, see screen_ask
+static u32 SIZE = 1 << 22; enum { ASK = 0xfff0 };   // words, fewer where memory is short; ASK: a command of our own, see screen_ask
 static u32 *queue, written, read_to, frames_sent, frames_drawn;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t more = PTHREAD_COND_INITIALIZER;
@@ -70,7 +71,7 @@ static void memory_open(void) {
     if (!n || !eglMakeCurrent(d, surface, surface, eglCreateContext(d, config, EGL_NO_CONTEXT, version))) { fprintf(stderr, "screen: EGL error %x\n", eglGetError()); exit(1); }
 }
 #ifdef __ANDROID__
-static void window_open(void) { memory_open(); }
+static void window_open(void) { if (getenv("PANEL")) { fprintf(stderr, "screen: this device's Vulkan driver can't draw the game\n"); exit(1); } memory_open(); }
 static void window_show(void) { render->show(0, 0); }
 #else
 static SDL_Window *window;
@@ -183,6 +184,7 @@ uint32_t screen_waiting(bool frames) {
 bool screen_behind(void) { return __atomic_load_n(&written, __ATOMIC_ACQUIRE) != __atomic_load_n(&read_to, __ATOMIC_SEQ_CST); }   // sends nothing
 bool screen_start(uint8_t *memory) {
     if (getenv("HEADLESS")) return false;
+    if (pager_on) SIZE = 1 << 20;
     guest = memory; queue = malloc(SIZE * 4);
     pthread_t t;
     return queue && !pthread_create(&t, NULL, draw_thread, NULL);
@@ -217,5 +219,5 @@ static bool state_saves, state_good;
 static void do_state(void *unused) { (void)unused; state_good = render->state(state_saves); }
 bool screen_state(bool save) { if (!queue) return true; if (!render->state) return false; state_saves = save; ask(do_state); return state_good; }
 void screen_settings(void) { if (queue) ask(do_settings); }
-void screen_corner(const uint32_t *pixels, uint32_t width, uint32_t height) { if (render->corner) render->corner(pixels, width, height); }
+void screen_corner(int left, const uint32_t *pixels, uint32_t width, uint32_t height) { if (render->corner) render->corner(left, pixels, width, height); }
 uint32_t screen_frames(void) { return __atomic_load_n(&frames_drawn, __ATOMIC_ACQUIRE); }

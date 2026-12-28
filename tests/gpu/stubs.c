@@ -5,7 +5,7 @@
 #include "state.h"
 #include <stdlib.h>
 #include <time.h>
-bool background = true, pager_on;
+bool background = true, pager_on; bool only_background(const char *name) { (void)name; return false; }
 double lag_now[LAG_POINTS];
 uint32_t course_loads;
 void pager_done(const uint8_t *at, uint32_t size) { (void)at; (void)size; }
@@ -22,3 +22,5 @@ void panel_show(int buffer) { (void)buffer; }
 u32 panel_next(void) { return 1; }
 bool panel_buffer_open(Panel *p, int buffer) { (void)p; (void)buffer; return false; }
 void panel_buffer_close(int buffer) { (void)buffer; }
+bool panel_second(void) { return false; }
+void panel_second_show(int buffer) { (void)buffer; }

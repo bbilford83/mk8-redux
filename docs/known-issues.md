@@ -19,8 +19,7 @@ here, please tell me and send your `mk8rlog.txt`.
 
 - **Online play.** There is none, and the game is told there's no network.
 - **More than one player.** Only the handheld's own controls work.
-- **Touch, tilt steering and the GamePad's screen.** The RG DS's second screen
-  isn't used.
+- **Tilt steering.**
 - **Your Miis.** Their faces are left out.
 - **Other versions of the game**, with an update, DLC or from another region.
 
@@ -30,9 +29,9 @@ here, please tell me and send your `mk8rlog.txt`.
 - Movies have no sound. The menu's movie and the two in the credits are black.
 - Distant karts are simpler, and they are worked out less often. The crowd, confetti
   and snow can be turned off or on in the [settings](settings.md).
-- The PC build draws with OpenGL ES and has faults the handheld doesn't:
-  no reflections on karts and roads, wrong headlights on some tracks, no taller
-  view and no menu. It's only for testing.
+- Handhelds without Vulkan use OpenGL ES. That's new and slow, reflections and
+  save states are missing, and headlights are wrong on some tracks.
+- In the menus, a faint darker strip can show at the top and bottom of a taller screen.
 
 ## Frame caps
 
@@ -52,16 +51,18 @@ This is at a very early stage. Expect crashes.
 
 - **It can freeze the whole handheld.** That happened in one of my long tests. Hold
   the power button until it turns off, then start it again.
-- It can run out of memory, and then the game closes itself. In my last
-  test a whole cup got to the end, and it closed while it loaded the next one. Restart
-  the game between cups.
+- It can run out of memory, and then the game closes itself. Whole cups got to the
+  end in my last tests, but I haven't played several in a row. Restart the game
+  between cups.
 - It uses up to about 500 MB on the card as extra memory while you play. Keep that free.
-- Races run at about 14 to 23 fps, and the game itself slows down too, to about 80 %
-  of its normal speed. A lower resolution or a frame cap doesn't help
+- Races average about 18 to 26 fps. The game itself slows down too when it gets
+  busy, most of all at race starts. A lower resolution or a frame cap doesn't help
   yet, but fewer **Racers** does.
-- It gets hot, and then it slows down even more.
+- It gets hot: after a minute or two mine is at 80 °C and slows its processor down by a third.
+  Undervolting may help significantly.
 - The start of a race takes a while to get going, most of all the first time on a
   track.
+- The background of the character and kart selection can still flicker a little.
 - Only an R36S with ArkOS was tested, no other handheld with the same chip.
 
 ## Setting up
@@ -74,4 +75,5 @@ This is at a very early stage. Expect crashes.
 
 - Battle and Time Trials.
 - Sleep and closing the lid.
-- Other systems than BananaOS on the RG DS and ArkOS on the R36S.
+- Other systems than the RG DS, ArkOS on the R36S and Android. That includes muOS and
+  square screens.

@@ -1,6 +1,6 @@
 [package]
 name = "mk8-redux-kit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -11,4 +11,6 @@ license = "MIT"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.17"
 miniz_oxide = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }

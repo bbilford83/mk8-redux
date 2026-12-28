@@ -164,9 +164,12 @@ bool state_get(void *p, size_t size) { piece(p, size); batch(); return !failed; 
 
 extern u8 __start_kept[], __stop_kept[];
 typedef struct { char magic[8]; u64 program, lies; s64 clock; u32 kept, small, chunks, threads; } Head;
+#ifndef THIS_FILE
+#define THIS_FILE "/proc/self/exe"
+#endif
 static u64 program(void) {                     // tells builds apart
     static u64 is;
-    FILE *f = is ? NULL : fopen("/proc/self/exe", "rb");
+    FILE *f = is ? NULL : fopen(THIS_FILE, "rb");
     u8 *b = f ? malloc(1 << 20) : NULL;
     for (size_t n; b && (n = fread(b, 1, 1 << 20, f));) is = is * 31 + sum(b, n);
     free(b); if (f) fclose(f);

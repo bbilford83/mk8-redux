@@ -2,7 +2,6 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,16 +31,42 @@ fn number(d: &[u8], at: usize, len: usize) -> Result<u64, String> {
     Ok(bytes.iter().fold(0, |n, &b| n << 8 | b as u64))
 }
 
+/// Reads all of `to` from there, from any thread.
+fn read_at(file: &File, to: &mut [u8], at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, to, at);
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < to.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut to[done..], at + done as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The file this program was given to read: how the Android app hands over the one the player picked.
+pub fn input() -> std::io::Result<File> {
+    #[cfg(unix)]
+    return Ok(std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?.into());
+    #[cfg(windows)]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 impl Wua {
+    /// path: "-" is `input`.
     pub fn open(path: &str) -> Result<Wua, String> {
-        let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let file = if path == "-" { input() } else { File::open(path) }.map_err(|e| format!("{path}: {e}"))?;
         let length = file.metadata().map_err(|e| e.to_string())?.len();
         let read = |offset: u64, size: u64| -> Result<Vec<u8>, String> {
             if offset.checked_add(size).is_none_or(|end| end > length) || size > 256 << 20 {
                 return Err("damaged or incomplete archive".into());
             }
             let mut out = vec![0; size as usize];
-            file.read_exact_at(&mut out, offset).map_err(|e| e.to_string())?;
+            read_at(&file, &mut out, offset).map_err(|e| e.to_string())?;
             Ok(out)
         };
         let footer = read(length.saturating_sub(FOOTER), FOOTER)?;
@@ -113,7 +138,7 @@ impl Wua {
                 offset += size(i)?;
             }
             let mut raw = vec![0; size(index % 16)? as usize];
-            self.file.read_exact_at(&mut raw, offset).map_err(|e| e.to_string())?;
+            read_at(&self.file, &mut raw, offset).map_err(|e| e.to_string())?;
             let data = if raw.len() as u64 == BLOCK {
                 raw
             } else {
@@ -137,7 +162,7 @@ impl Wua {
         let end = self.length - FOOTER;
         for at in (0..end).step_by(piece.len()) {
             let n = piece.len().min((end - at) as usize);
-            self.file.read_exact_at(&mut piece[..n], at).map_err(|e| e.to_string())?;
+            read_at(&self.file, &mut piece[..n], at).map_err(|e| e.to_string())?;
             sum.add(&piece[..n]);
         }
         sum.add(&self.footer[..96]);

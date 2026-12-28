@@ -29,6 +29,7 @@ e="$to/engine"       # the player's own things are beside it, so an update can r
 mkdir -p "$e/vk" "$e/licenses" "$to/roms"
 cp "$engine/mk8" "$engine/mk8-redux" "$makeshaders" "$glslang/glslangValidator" "$first" "$e/"
 cp "$driver/libvulkan_panfrost.so" "$e/vk/"
+cp scripts/update-handheld.sh "$e/update.sh"
 cp scripts/play.sh scripts/screen.sh scripts/fast.sh LICENSE NOTICE CREDITS.md "$e/"
 cp "$shaders/shaders.list" "$e/spirv.list"; cp "$shaders/shaders.recipes" "$e/spirv.recipes"
 cp assets/fonts/menu.font assets/fonts/font.ttf "$e/"
@@ -42,7 +43,7 @@ a dumped folder with code and content in it. It has to be the US version without
 updates. Then open MK8 Redux under Ports on the handheld.
 END
 find "$to" -type f -exec chmod 644 {} +
-chmod 755 "$e"/{mk8,mk8-redux,makeshaders,glslangValidator,first-start,play.sh,screen.sh,fast.sh} "$out/MK8 Redux.sh"
+chmod 755 "$e"/{mk8,mk8-redux,makeshaders,glslangValidator,first-start,play.sh,screen.sh,fast.sh,update.sh} "$out/MK8 Redux.sh"
 # first-start looks for damaged files with it, and goes by it which of the game's files it has to make anew
 (cd "$e" && find . -type f ! -name engine.sha256 | sed 's/^\.\///' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 sha256sum > "$out/sums" && mv "$out/sums" engine.sha256)
 zip="$out/mk8-redux-handheld-$version-aarch64.zip"

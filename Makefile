@@ -20,8 +20,9 @@ CFLAGS += -march=armv8-a -mtune=$(TUNE)
 GAME_CFLAGS = -fno-ipa-ra
 else ifeq ($(ARCH),android)
 CC = $(firstword $(wildcard $(ANDROID_NDK_HOME)/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang))
-CFLAGS += -march=armv8-a -mtune=cortex-a53 -fPIE
-LIBS = -lm -pie
+# The app's library, see android/: start.c loads it.
+CFLAGS += -march=armv8-a -mtune=cortex-a76 -fPIC -include android/app.h -ffile-prefix-map=$(CURDIR)=.
+LIBS = -shared -Wl,-soname,libmk8.so -Wl,-Bsymbolic -Wl,-z,defs -Wl,-z,max-page-size=16384 -lm -ldl -landroid -laaudio
 else
 CC = gcc
 CFLAGS += -mfma -ffile-prefix-map=$(CURDIR)=.
@@ -46,6 +47,16 @@ GEN = $(O)/hand.o $(O)/entries.o $(O)/written/places.o
 CFLAGS += -DWRITTEN_ONLY
 endif
 RUN = $(patsubst runtime/%.c,$(O)/%.o,$(wildcard runtime/*.c))
+ifeq ($(ARCH),android)
+RUN := $(filter-out $(O)/panel.o,$(RUN)) $(O)/app.o
+all: $(O)/mk8 $(O)/libstart.so
+$(O)/app.o: android/app.c android/app.h runtime/panel.h
+	@mkdir -p $(O)
+	$(CC) $(CFLAGS) -Wall -Wextra -c -o $@ $<
+$(O)/libstart.so: android/start.c
+	@mkdir -p $(O)
+	$(CC) -O2 -shared -fPIC -Wl,-soname,libstart.so -Wl,-z,max-page-size=16384 -o $@ $< -ldl -llog
+endif
 ifneq ($(filter x64 train,$(ARCH)),)
 LIBS += -lSDL2 -lEGL -lGLESv2
 else ifeq ($(ARCH),android)
@@ -79,7 +90,7 @@ calls:
 	mkdir -p $(G)/calls; ln -sfn ../gen $(G)/calls/gen; ln -sfn ../content $(G)/calls/content
 	$(MAKE) G=$(G)/calls DEFS=-DCALL_PROFILE PGO=0 $(G)/calls/x64/mk8
 	cd $(G)/calls && for s in 210 270 330; do rm -rf run$$s; mkdir -p run$$s/save; \
-		(cd run$$s && HEADLESS=1 HALF_RATE=0 AUTO=1 MASH=1 SECONDS_MAX=$$s ../x64/mk8 ../../gen/image.bin ../../content save > log 2>&1) & done; wait
+		(cd run$$s && HEADLESS=1 SOUND=0 HALF_RATE=0 AUTO=1 MASH=1 SECONDS_MAX=$$s ../x64/mk8 ../../gen/image.bin ../../content save > log 2>&1) & done; wait
 	cat $(G)/calls/run210/calls.txt $(G)/calls/run270/calls.txt $(G)/calls/run330/calls.txt > $(G)/calls.txt.part
 	mv $(G)/calls.txt.part $(G)/calls.txt
 # What the writer without a compiler goes by, from both of the above: numbers by address, no code. RPX: the game's Turbo.rpx.

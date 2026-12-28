@@ -29,6 +29,11 @@ if [ -n "$menu" ] && [ -z "$MK8_APART" ] && command -v systemd-run > /dev/null; 
     exec systemd-run --quiet --collect --setenv=MK8_APART=1 --setenv=MK8_DEVICE=$MK8_DEVICE /bin/sh "$PWD/engine/play.sh" "$@"
 fi
 
+# From here on everything that goes wrong is in the log, also before the game starts.
+[ -f mk8rlog.txt ] && mv mk8rlog.txt mk8rlog.last.txt
+{ echo "play: MK8 Redux $(cat engine/VERSION) in $PWD"; uname -a; grep -h PRETTY_NAME "$MK8_ROOT/etc/os-release"; } > mk8rlog.txt 2>&1
+exec 2>> mk8rlog.txt
+
 # --- its settings ---
 
 if [ $MK8_DEVICE = small ]; then
@@ -37,8 +42,8 @@ else
     set -- PANVK_DRM_OVERLAP=1 PANVK_HEAPS=8 LIGHTS_EVERY=4 GLOW_EVERY=2 KART_FAR=1000 KART_LOD=0.08 "$@"
 fi
 mkdir -p roms game shaders/spirv saves
+sh engine/update.sh check > /dev/null 2>&1 < /dev/null &   # the next start asks
 (cd engine && chmod +x mk8 first-start mk8-redux makeshaders glslangValidator) 2> /dev/null   # a copy over USB leaves them without
-[ -f mk8rlog.txt ] && mv mk8rlog.txt mk8rlog.last.txt
 # The program looks for these beside what they belong to.
 put() { cmp -s "engine/$1" "$2/$1" || cp "engine/$1" "$2/"; }
 put menu.font game; put font.ttf game; put spirv.recipes shaders
@@ -52,14 +57,14 @@ play() {
         FRAME_CAP=60 HIDE=4 DYNRES=auto OWN_WALKS=1 HELPS=1 SOLO=60 COPY_DRAWS=1 VERTEX_WAIT=2 LATE_SIGNAL=1 \
         "$@" sh engine/screen.sh sh engine/fast.sh engine/first-start engine/mk8 game/image.bin game/content saves
 }
-if [ $MK8_DEVICE = large ]; then (play "$@") > mk8rlog.txt 2>&1; exit; fi
+if [ $MK8_DEVICE = large ]; then (play "$@") >> mk8rlog.txt 2>&1; exit; fi
 
 # --- a small one: watched ---
 
 run='' ssh_was=''
 back() {
     trap - EXIT
-    [ -z "$run" ] || { pkill -x 'mk8|first-start'; wait "$run"; }   # fast.sh then puts the clocks back
+    [ -z "$run" ] || { { pkill -x 'mk8|first-start' || killall mk8 first-start; } 2>/dev/null; wait "$run"; }   # fast.sh then puts the clocks back
     echo "$ssh_was" | while read -r pid was; do [ -z "$pid" ] || echo "$was" > "/proc/$pid/oom_score_adj"; done 2>/dev/null
     [ -z "$menu" ] || systemctl start --job-mode=ignore-dependencies $menu   # or it plays the start-up video first
 }
@@ -71,14 +76,16 @@ for s in $(pidof sshd); do
 "
     echo -1000 > "/proc/$s/oom_score_adj"
 done 2>/dev/null
-play "$@" > mk8rlog.txt 2>&1 &
+play "$@" >> mk8rlog.txt 2>&1 &
 run=$!
 sleep 1
-# pgrep, not pidof: pidof there leaves out a program that waits on the hardware, just when memory is short.
+# pidof only where there's no pgrep: on ArkOS it leaves out a program that waits on the hardware, just when memory is short.
 # The first start's own programs are watched as the game is.
 while kill -0 $run 2>/dev/null; do
-    game=$(pgrep -x 'mk8|mk8-redux|makeshaders')
-    left=$(awk '/^MemAvailable/ { a = $2 } /^CmaFree/ { c = $2 } END { print int((a - c) / 1024) }' "$MK8_ROOT/proc/meminfo")
+    game=$(pgrep -x 'mk8|mk8-redux|makeshaders' 2>/dev/null || pidof mk8 mk8-redux makeshaders)
+    # With what Mali's kernel driver keeps for the next time: Linux gets it when it's short, but doesn't count it.
+    pool=$(cat "$MK8_ROOT"/sys/class/misc/mali0/device/mem_pool_size "$MK8_ROOT"/sys/kernel/debug/mali0/ctx/*_*/mem_pool_size 2>/dev/null | awk '{ n += $1 } END { print int(n * 4) }')
+    left=$(awk -v p="${pool:-0}" '/^MemAvailable/ { a = $2 } /^CmaFree/ { c = $2 } END { print int((a - c + p) / 1024) }' "$MK8_ROOT/proc/meminfo")
     [ "$left" -ge 40 ] && low=0 || low=$((low + 1))
     [ "${low:-0}" -lt 5 ] || { echo "play: $left MB left for 5 s, stopped" >> mk8rlog.txt; [ -z "$game" ] || kill -9 $game; }
     for g in $game; do echo 1000 > "/proc/$g/oom_score_adj"; done 2>/dev/null; sleep 1

@@ -101,6 +101,19 @@ touch any of it. The log's `render: without` and `no SPIR-V` lines show what was
 changes, the handheld makes them all once in a process of its own (`shaders_prepare`), which fills the driver's cache in `shaders/`. If `Recipe`
 in `render_vk.c` changes, change `SIZE` in `tools/pack.py` and `tools/recipes.py` too and play again.
 
+## Android
+
+`android/` is the app: `Launcher`, `Builder` (installs, by starting `mk8-redux make`) and `Game`, with `app.c` between it and
+the runtime. The runtime is a library there, which `start.c` always loads at the same address, as save states need. What
+differs in `runtime/` is under `__ANDROID__`, in `panel_android.h`, or redefined in `android/app.h`. Two things come from
+phones' drivers rather than from Android: `passes.h` stands in for dynamic rendering before Vulkan 1.3, and a pipeline with
+more uniform blocks than the driver moves gets sets of its own (`own_set`). `OLD_VULKAN=1` plays with both on a PC.
+
+The pack has the forms PCs use too (`makeshaders -all`): a phone pushes 128 or 256 bytes, the handhelds' driver up to 4096. That is
+also why `shaders.recipes` isn't in the app: its pipelines are for the handhelds' forms.
+
+`scripts/android/build.sh` makes the `.apk`. Android only updates an app that is signed with the same key: `KEYSTORE=`.
+
 ## Byte for byte
 
 Two builds from the same sources, the same `build/calls.txt` and the same `build/train.profdata` are alike. Those two files come from races
@@ -109,8 +122,17 @@ that never run quite the same, so two people's builds differ. That is a differen
 ## Making a release
 
 1. `scripts/compile.sh <dump> engine`, `scripts/build-driver.sh`, `scripts/build-glslang.sh`, `scripts/build-makeshaders.sh` and
-   `scripts/build-first-start.sh`, the last two also with `pc`.
-2. `python3 tests/first-start.py`: every screen of the first start, stopping and going on, with stand-ins for the other programs.
+   `scripts/build-first-start.sh`, the last two also with `pc`. For the kit for Windows `scripts/fetch.sh windows` and
+   `scripts/build-makeshaders.sh windows`.
+2. `python3 tests/first-start.py`: every screen of the first start and of updating, stopping and going on, with stand-ins for the other programs.
 3. `scripts/kit.sh`: `bin/`, with the folder for the handhelds and its `.zip`. Nothing in there is made from the game; look through
    `unzip -l bin/*.zip` all the same.
-4. `kit/build-release.sh <out dir>`: the window, its AppImage, and the `.tar.gz` that older kits update from.
+4. `kit/build-release.sh <out dir>`: the window for Windows and Linux, its AppImage, and the `.tar.gz` files that older kits update
+   from. On Windows `src/pc.rs` does what `scripts/build.sh` and `first-start -pc` do on Linux: a change to one belongs in the
+   other too. Both make the same files, but for `spirv.pack` when their SPIRV-Tools differ (`SPIRV_TOOLS=` in
+   `scripts/build-makeshaders.sh pc` takes the same sources) and the order in it.
+   `APK=` puts the Android app with them.
+
+The handheld (`scripts/update-handheld.sh`), the app and the kit update from the latest release, so its files keep these names:
+`mk8-redux-handheld-<version>-aarch64.zip`, one `.apk`, `SHA256SUMS.txt`, and the tag is `v<version>`. `MK8_REDUX_RELEASES=`
+is another address to look at, to try an update out before there is one.

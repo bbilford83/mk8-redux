@@ -12,7 +12,7 @@ of emulated.
 
 You bring your own game: **no game data is included**, and it only works with a
 copy you dumped from your own Wii U. This is an early version, made and tested
-on the Anbernic RG DS and R36S.
+on the Anbernic RG DS, the R36S and the AYN Thor.
 
 ## How it runs
 
@@ -24,16 +24,20 @@ speed, so races don't go into slow motion.
 | Handheld | Chip | State |
 |---|---|---|
 | Anbernic RG DS | RK3568, Mali-G52, 3 GB | My test handheld, with BananaOS |
-| R36S and similar | RK3326, Mali-G31, 1 GB | **Very early and unstable.** About 14 to 23 fps in races, slower than normal speed, and it can crash or freeze the handheld. Only an R36S with ArkOS was tested |
+| R36S and similar | RK3326, Mali-G31, 1 GB | **Very early and unstable.** About 18 to 26 fps in races, sometimes slower than normal speed, and it can crash or freeze the handheld. Only an R36S with ArkOS was tested |
+| Android 11 or newer | 64-bit ARM | New. Runs at 60 fps on my AYN Thor at full resolution |
 | Anything else | | Not tested |
 
 ## What works
 
 - The menus, Grand Prix races, sound and saving
-- A taller view that fills a 4:3 screen, without stretching the picture
+- A taller view that fills a 4:3 or 1:1 screen, without stretching the picture
 - A menu with settings, your own button layout, three save states, restart and quit
 - Frame caps at 30, 40, 50 and 60 fps, and lower resolutions in your screen's shape
-- It looks for your screen and controller by itself. Only tested on the RG DS so far
+- It looks for your screen and controller by itself
+- The GamePad's screen on a second screen, with touch
+- An overlay with the frame rate, temperature, battery and clock
+- It tells you when a new version is out and updates itself, if you let it
 - Vulkan, with a graphics driver tuned for Mali handhelds
 
 There's no online play, and only one player for now. The
@@ -61,12 +65,14 @@ The recompiler will let you know if you have the wrong version.
 2. Copy your game into `MK8 Redux/roms`.
 3. Open **MK8 Redux** under Ports. It sets your game up and starts it.
 
-Or let a Linux PC do that part, which is faster: drop your game on the kit's window,
-or run this in the kit:
+Or let a PC with Windows or Linux do that part, which is faster: drop your game on the kit's window,
+or on Linux run this in the kit:
 
 ```bash
 scripts/build.sh path/to/your/game
 ```
+
+On Android there is an app that does it all on the device: [Start here](START_HERE.md#c-on-android).
 
 **Don't share the folder once your game is in it.** `game` has the game's files and
 code made from it. The same goes for shaders and save states.
@@ -113,7 +119,7 @@ shortcuts always stay the same.
 - Achieving stable 60 fps on most devices - high priority
 - Fixing texture bugs - high priority
 - Multiplayer - medium priority
-- Mod and update support - medium priority
+- Mods, DLC and game updates - medium priority
 
 ## For developers
 

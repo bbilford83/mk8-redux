@@ -1,17 +1,20 @@
 // makeshaders [options] <shaders.list> <image.bin> <content folder> <out.pack>: makes the game's shaders from the
 // player's own game files, all that packed() in render_vk.c looks for. The list says where they are: see shaders.h.
 //   -small     smaller ones, which take four times as long: what tools/pack.py does
-//   -all       also the forms only a PC's driver uses
+//   -all       also the forms only the drivers of PCs and phones use
 //   -first     only the menus' and the first cup's
 //   -j <n>     threads (as many as there are cores)
 //   -progress  writes "<done> <all>" lines to stdout, for a progress bar
 //   -names <file>  writes the shaders' names there
+//   -V --quiet -o <out> <text>   makes one shader, as glslangValidator does: the Android app has it under that name too
 //   -learn     makes no shaders, but puts their number and checks in the list, for listshaders.c
 // Without spirv.cpp (-DSPAWN) it starts glslangValidator, and spirv-opt for -small, for each shader.
 #include "shaders.h"
 #include <errno.h>
+#ifdef SPAWN
 #include <spawn.h>
 #include <sys/wait.h>
+#endif
 
 static Head *head; static const Source *sources; static const Stage *stages; static const ShaderKey *keys; static Which *which;
 static u8 **code;                              // of each stage; its registers are after it
@@ -157,7 +160,20 @@ static void together(void *(*what)(void *), u32 expected) {
 }
 static int by_name(const void *a, const void *b) { const u64_t x = ((const Entry *)a)->name, y = ((const Entry *)b)->name; return x < y ? -1 : x > y; }
 
+#ifndef SPAWN
+static int one_make(const char *to, const char *from) {
+    size_t size; u32 bytes = 0; const u8 *text = whole_file(from, &size); char *ended = need(calloc(1, size + 1));
+    if (text) memcpy(ended, text, size);
+    spirv_start(); u32 *w = text ? spirv_make(ended, strstr(from, ".frag") != NULL, false, &bytes) : NULL;
+    FILE *f = w ? fopen(to, "wb") : NULL; const bool good = f && fwrite(w, 1, bytes, f) == bytes;
+    return !(f && !fclose(f) && good);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifndef SPAWN
+    if (argc == 6 && !strcmp(argv[1], "-V")) return one_make(argv[4], argv[5]);
+#endif
     const char *names = NULL; bool first = false; const double from = seconds();
     threads = (u32)sysconf(_SC_NPROCESSORS_ONLN);
     for (; argc > 1 && argv[1][0] == '-'; argc--, argv++) {

@@ -44,15 +44,20 @@ pub struct Job {
     took: Option<std::time::Duration>,
 }
 
+/// what sets a game up, which every kit has in its folder.
+pub fn program(kit: &Path) -> PathBuf {
+    kit.join("bin").join("pc").join(if cfg!(windows) { "mk8-redux.exe" } else { "first-start" })
+}
+
 /// the kit's folder: the one the program sits in, or above it, with the
-/// scripts in it. An AppImage runs from a mount of its own, the file it
+/// programs in it. An AppImage runs from a mount of its own, the file it
 /// came in sits in the kit. With no kit around, the one the program carries.
 pub fn kit_root() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("MK8_REDUX_KIT") {
         return Ok(dir.into());
     }
     let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok());
-    let found = exe.as_deref().and_then(Path::parent).and_then(|dir| dir.ancestors().find(|dir| dir.join("scripts").join("build.sh").is_file() && dir.join("bin").is_dir()).map(Path::to_path_buf));
+    let found = exe.as_deref().and_then(Path::parent).and_then(|dir| dir.ancestors().find(|dir| program(dir).is_file()).map(Path::to_path_buf));
     match found {
         Some(dir) => Ok(dir),
         None if PACK.is_empty() => Ok(std::env::current_dir().unwrap_or_default()),
@@ -69,8 +74,7 @@ static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kit.pack"));
 /// in the user's own, where the kit didn't say otherwise before.
 fn unpack() -> std::io::Result<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).ok_or_else(|| std::io::Error::other(format!("{name} isn't set")));
-    let home = var("HOME")?;
-    let data = var("XDG_DATA_HOME").unwrap_or_else(|_| home.join(".local/share")).join("mk8-redux");
+    let (data, home) = if cfg!(windows) { (var("LOCALAPPDATA")?.join("MK8 Redux"), var("USERPROFILE")?) } else { (var("XDG_DATA_HOME").or_else(|_| var("HOME").map(|home| home.join(".local/share")))?.join("mk8-redux"), var("HOME")?) };
     let kit = data.join("kit");
     let stamp = {
         use std::hash::{Hash, Hasher};
@@ -115,7 +119,10 @@ fn unpack_into(mut pack: &[u8], kit: &Path) -> std::io::Result<()> {
         let path = name.split('/').fold(kit.to_path_buf(), |path, part| path.join(part));
         std::fs::create_dir_all(path.parent().unwrap_or(kit))?;
         std::fs::write(&path, take(&mut pack, size)?)?;
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        #[cfg(not(unix))]
+        let _ = mode;
     }
     Ok(())
 }
@@ -126,7 +133,22 @@ pub struct Wanted<'a> {
     pub out: &'a Path,
 }
 
-/// the script for a job, and its arguments.
+/// the program for a job, and its arguments: on Linux the kit's scripts.
+#[cfg(windows)]
+fn command(kit: &Path, kind: Kind, wanted: &Wanted) -> Command {
+    let mut command;
+    if kind == Kind::Build {
+        command = Command::new(program(kit));
+        command.arg("pc").arg(kit).arg(wanted.game).arg(wanted.out);
+    } else {
+        command = Command::new(std::env::current_exe().unwrap_or_default());
+        command.arg("--update").arg(kit);
+    }
+    std::os::windows::process::CommandExt::creation_flags(&mut command, crate::update::NO_WINDOW);
+    command.current_dir(kit).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+#[cfg(unix)]
 fn command(kit: &Path, kind: Kind, wanted: &Wanted) -> Command {
     let script = match kind {
         Kind::Build => "build.sh",
@@ -270,7 +292,11 @@ impl Job {
     }
 
     pub fn cancel(&mut self) {
+        #[cfg(unix)]
         let _ = Command::new("kill").args(["-TERM", "--", &format!("-{}", self.child.id())]).status();
+        // what it started ends with it
+        #[cfg(windows)]
+        let _ = self.child.kill();
     }
 }
 
@@ -284,6 +310,9 @@ fn time_text(seconds: u64) -> String {
 
 /// what update's check says: the newer version out, None when this one is
 /// the latest, or an error when it could not tell.
+#[cfg(windows)]
+pub use crate::update::newer as newer_version;
+#[cfg(unix)]
 pub fn newer_version(kit: &Path) -> Result<Option<String>, ()> {
     let mut command = Command::new("bash");
     command.arg(kit.join("scripts").join("update.sh")).arg("--check").current_dir(kit).stdin(Stdio::null()).stderr(Stdio::null());
@@ -304,7 +333,7 @@ mod tests {
         let (_, lines) = channel();
         let mut job = Job {
             kind: Kind::Build,
-            child: Command::new("true").spawn().unwrap(),
+            child: Command::new(if cfg!(windows) { "hostname" } else { "true" }).spawn().unwrap(),
             lines,
             log: Vec::new(),
             file: None,

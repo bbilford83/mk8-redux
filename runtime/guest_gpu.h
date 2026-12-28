@@ -82,7 +82,9 @@ typedef struct Image {
     u32 found, parked_size, parked_of; u8 *parked;   // put away: the frame of the last look, packed bytes, plain bytes
     struct Size { Name name; u32 width, height; } *sizes;   // of the scene's targets: one for each step, made together
     u32 step;                                  // which of them name, width and height are now
+    bool halved;                               // the shadows on the scene, at half its size: see shadow_picture
     bool tv;                                   // shown as it is, with the menus and the race's numbers on it
+    u8 averaged;                               // the game has one level, the smaller ones are ours: 1 the average, 2 its square; see averages
 } LINE Image;
 // The 3D scene can be drawn smaller while the GPU can't keep up (DYNRES, see
 // render_vk.c). Every target as big as the screen has a smaller twin for each
@@ -93,7 +95,8 @@ enum { STEPS = 3 };
 static float step_size[STEPS] = {1, 0.85f, 0.7f};   // SMALLER=0.85,0.7: the menu has others for bigger screens
 static bool stepping;
 static u32 step, full_until;                   // full_until: a frame; menus put the TV's picture behind their 3D models, so they stay at full size
-static struct { Image i; const Image *of; u32 version; bool on; } shot;   // a copy of the depth buffer, see shot_take
+static struct { Image i; const Image *of; u32 version; bool on, direct; } shot;   // a copy of the depth buffer, see shot_take
+static bool can_look;                          // a pass that only tests against the depth buffer may read it too, without a copy
 static Image *images[1024];
 static u32 numbers;
 static u32 pictures = 1;                       // the TV's that the game finished; frame also counts a full buffer in the middle of one
@@ -129,6 +132,7 @@ static GLenum internal_of(const Surface *s) {
     u32 f = s->format & 63;
     if (is_depth(s)) return f == 5 ? GL_DEPTH_COMPONENT16 : f == 0x11 ? GL_DEPTH24_STENCIL8 : f == 0x1c ? GL_DEPTH32F_STENCIL8 : GL_DEPTH_COMPONENT32F;
     if (f == 5) return GL_R16F;
+    { static int vsm = -1; if (vsm < 0) vsm = getenv("VSM") ? atoi(getenv("VSM")) : 0; if (vsm && f == 0x1e && s->width == 1024 && s->height == 1024) return vsm == 1 ? 0x822C : GL_RG16F; }   // TEST: GL_RG16
     if (f >= 0x31 && f <= 0x33 && !have_blocks) return s->format & 0x400 ? GL_SRGB8_ALPHA8 : GL_RGBA8;
     if (f >= 0x34 && f <= 0x35 && !have_rgtc) return s->format & 0x200 ? (f == 0x34 ? GL_R8_SNORM : GL_RG8_SNORM) : f == 0x34 ? GL_R8 : GL_RG8;
     if (s->format == 0x234) return GL_COMPRESSED_SIGNED_RED_RGTC1_EXT;
@@ -149,11 +153,14 @@ static u32 levels_of(const Surface *s) {
 // Compressed textures the GPU can't read are decoded, without their biggest
 // level: these screens don't show it, and it takes three quarters of the memory.
 static bool decoded(const Surface *s) { u32 f = s->format & 63; return f >= 0x31 && f <= 0x35 && !(f < 0x34 ? have_blocks : have_rgtc); }
+static bool unpacked(const Image *i) { return decoded(&i->s) || (i->averaged && (i->s.format & 63) > 0x33); }   // the averaged ones' smaller levels are ours, and we don't pack
 static u32 image_slot(u32 at) { return at * 2654435761u >> 22; }   // addresses are too regular to use as they are
+static bool halve;
 static Image *image_make(const Surface *s, u32 hw, bool drawn) {
     Image *i = lines(sizeof *i);
-    *i = (Image){.s = *s, .hw = hw, .layers = layers_of(s), .target = target_of(s), .internal = internal_of(s), .drawn = drawn, .age = now, .checked = write_clock, .used = frame, .number = numbers++};
-    float k = drawn && s->width >= 256 && (s->dim == 1 || (s->dim == 5 && !is_depth(s))) ? scale : 1;   // lighting is an array of two; shadows stay
+    *i = (Image){.s = *s, .hw = hw, .layers = layers_of(s), .target = target_of(s), .internal = internal_of(s), .drawn = drawn, .age = now, .checked = write_clock, .used = frame, .number = numbers++, .halved = drawn && halve};
+    float k = drawn && s->width >= 256 && (s->dim == 1 || (s->dim == 5 && !is_depth(s))) ? i->halved ? scale / 2 : scale : 1;   // lighting is an array of two; shadows stay
+    if (k != 1 && s->width == 854) k = fminf(k * 1.5f, fmaxf(k, 1));   // the GamePad's: as wide on its screen as the TV's 1280 on theirs
     i->width = at_least((u32)((float)s->width * k + 0.5f), 1); i->height = at_least((u32)((float)s->height * (drawn && s->width == 1280 && s->height == 720 ? k * tall : k) + 0.5f), 1);
     i->bytes = i->layers * format_bytes(s->format) * s->pitch * s->height / (format_blocks(s->format) ? 4 : 1);
     u32 levels = levels_of(s);
@@ -188,7 +195,7 @@ static void image_dim(u32 format, bool plain, u8 *p, u32 bytes) {
 static void image_load(Image *i) {
     u32 levels = levels_of(&i->s);
     if (i->missing || is_depth(&i->s)) return;
-    bool decode = decoded(&i->s);
+    bool decode = unpacked(i);
     u8 *data = malloc(surface_level_bytes(&i->s, 0) + 16), *pixels = decode ? malloc((size_t)(i->width + 3) * (i->height + 3) * 4 + 64) : NULL;
     for (u32 l = i->drop; l < levels; l++) {
         u32 w = at_least(i->s.width >> l, 1), h = at_least(i->s.height >> l, 1), f = i->s.format & 63;
@@ -204,6 +211,16 @@ static void image_load(Image *i) {
             else if (f == 0xb) for (u32 k = 0; k < bytes / 2; k++) p[k] = (uint16_t)(p[k] << 12 | (p[k] & 0xf0) << 4 | (p[k] >> 4 & 0xf0) | p[k] >> 12);
             if (i->s.dim == 3 && shine < 256) image_dim(f, decode, decode ? pixels : data, bytes);
             image_upload(i, l - i->drop, z, w, h, bytes, decode ? pixels : data);
+            if (i->averaged) {
+                u8 *at = decode ? pixels : data; const u32 n = bytes / (w * h);
+                for (u32 k = 1, a = w, b = h; a > 1 || b > 1; k++) {
+                    const u32 to_a = at_least(a / 2, 1), to_b = at_least(b / 2, 1), x = a > 1 ? n : 0, y = b > 1 ? a * n : 0; u8 *to = at;   // smaller than what is still to be read
+                    for (u32 v = 0; v < to_b; v++) for (u32 u = 0; u < to_a; u++) for (u32 c = 0; c < n; c++) { const u8 *q = at + (v * 2 * a + u * 2) * n + c; *to++ = (u8)((q[0] + q[x] + q[y] + q[x + y] + 2) / 4); }
+                    a = to_a; b = to_b; if (i->averaged == 1) { image_upload(i, k, z, a, b, a * b * n, at); continue; }
+                    u8 *square = malloc(a * b * n); for (u32 c = 0; c < a * b * n; c++) square[c] = (u8)((at[c] * at[c] + 127) / 255);
+                    image_upload(i, k, z, a, b, a * b * n, square); free(square);
+                }
+            }
         }
     }
     free(data); free(pixels);
@@ -219,7 +236,8 @@ static Image *image_find(const Surface *s, bool drawn) {
         // A depth target is read back as a color format of the same size.
         if (!same && !(!drawn && is_depth(&i->s) && !is_depth(s) && format_bytes(i->s.format) == format_bytes(s->format))) continue;
         if (drawn && i->internal != internal_of(s) && !same) continue;
-        if (!i->drawn && (i->target != target_of(s) || i->internal != internal_of(s))) continue;
+        if (!i->drawn && (i->target != target_of(s) || (i->averaged ? i->s.format != s->format : i->internal != internal_of(s)))) continue;
+        if (i->s.dim == 3 && s->dim == 3 && i->layers != layers_of(s)) continue;   // where the last course's reflections were, the next one may have more of them
         if (!best || i->age > best->age) best = i;
     }
     if (best && pager_on) { best->found = frame; image_wanted(best); }
@@ -238,6 +256,10 @@ static void image_free(Image *i) {
 // A look costs a pass over the page stamps, so once a frame.
 static Image *texture_get(const Surface *s) {
     Image *i = image_find(s, false);
+    // Another texture in the same place, laid out in another way.
+    if (i && !i->drawn && (i->s.swizzle != s->swizzle || i->s.tile != s->tile || i->s.pitch != s->pitch || i->s.mip_image != s->mip_image)) {
+        image_free(i); i = NULL;
+    }
     if (i && i->used == frame) return i;
     if (i && i->drawn) {
         // Written by the game since: something else lives here now.
@@ -763,6 +785,18 @@ static bool reads(const Program *p, const Image *image) {
             if (be(S.textures[stage][__builtin_ctz(left)].w + 9) == image->s.image) return true;
     return false;
 }
+// The shadows as the scene shows them, made from its depth and the shadow maps by one draw over all of it. They
+// are drawn at half the scene's size: 1.6 ms less on the RG DS. HALF_SHADOWS=0 for all of it.
+static bool shadow_picture(const Program *p) {
+    static int on = -1; if (on < 0) on = !getenv("HALF_SHADOWS") || setting_on("HALF_SHADOWS");
+    if (!on || (p->pixel.targets & 255) != 1 || !S.has_color[0] || be(S.color[0] + 1) != 1280 || be(S.color[0] + 2) != 720 || S.depth_control & 6) return false;
+    for (u32 left = p->pixel.textures; left; left &= left - 1) {
+        const u32 *w = S.textures[1][__builtin_ctz(left)].w;   // a shadow map: square, a slice for near and one for far
+        if (be(w) == 5 && be(w + 3) == 2 && be(w + 1) == be(w + 2) && be(w + 1) >= 1024) return true;
+    }
+    return false;
+}
+static bool depth_written(void) { return (S.depth_control & 6) == 6 || S.depth_control & 1; }
 static bool reads_watched(const Program *p) {
     for (int stage = 0; stage < 2; stage++)
         for (u32 left = (stage ? &p->pixel : &p->vertex)->textures; left; left &= left - 1) {
@@ -772,6 +806,12 @@ static bool reads_watched(const Program *p) {
     return false;
 }
 static bool spots = true;                      // setting: light spots of karts, sparks and headlights
+// At half the scene's size, without its depth: they fade out with the distance from it all the same. 2.2 ms less in a
+// picture with 28 of them on the RG DS. HALF_SPOTS=0 for all of it.
+static bool spot_picture(void) {
+    static int on = -1; if (on < 0) on = !getenv("HALF_SPOTS") || setting_on("HALF_SPOTS");
+    const u32 *c = S.color[0]; return on && S.has_color[0] && S.masks & 0xff && be(c) == 5 && be(c + 1) == 1280 && be(c + 2) == 720 && be(c + 3) == 2 && (be(c + 5) & 63) == 0x16;
+}
 // Draws of the depth pass write normals to the second target alone. Only the light spots read those.
 static bool normals_only(const Program *p) { return p->pixel.targets & 2 && S.has_color[1] && S.masks & 0xf0 && !(p->pixel.targets & 1 && S.has_color[0] && S.masks & 15) && S.has_depth && S.depth_control & 4; }
 // Attaches what the next draw writes. Every other set of attachments is another
@@ -780,14 +820,15 @@ static bool normals_only(const Program *p) { return p->pixel.targets & 2 && S.ha
 static void targets_bind(const Program *p) {
     Target t[9] = {{0}};
     u32 width = ~0u, height = ~0u, writes = 0;
-    float k = 1, ky = 1;
+    float k = 1, ky = 1; const bool spot = spot_picture(), half = spot || shadow_picture(p);
     if (stepping && screen && be(S.color[0] + 1) == 1280 && be(S.color[0] + 9) != screen->s.image && reads(p, screen)) full_until = frame + 60;
     for (u32 i = 0; i < 8; i++) {
         if (!(p->pixel.targets >> i & 1) || !S.has_color[i] || !(S.masks >> (i * 4) & 15)) continue;
         if (!spots && i == 1 && normals_only(p)) continue;
         Surface s; surface_read(&s, S.color[i]);
         if (!s.image) continue;
-        Image *image = target_get(&s, true);
+        if (half) { Image *old = image_find(&s, true); if (old && !old->halved) image_free(old); }
+        halve = half; Image *image = target_get(&s, true); halve = false;
         t[i] = (Target){image, be(S.color[i] + 29), be(S.color[i] + 30)};
         writes |= 1u << i;
         if (image->internal == GL_RGBA32UI) { image->back |= 1u << t[i].level; blocks_due = true; }
@@ -797,7 +838,7 @@ static void targets_bind(const Program *p) {
         if (h < height) height = h;
     }
     Surface s; surface_read(&s, S.depth);
-    if (S.has_depth && s.image && S.depth_control & 3) {
+    if (S.has_depth && s.image && S.depth_control & 3 && !spot) {
         Image *image = target_get(&s, true);
         if (width == ~0u || (image->width >= width && image->height >= height)) {
             t[8] = (Target){image, 0, be(S.depth + 30)};
@@ -809,7 +850,12 @@ static void targets_bind(const Program *p) {
     view.spare = false;
     const Image *d = shared && !other && view.t[8].image && view.t[8].image->target == GL_TEXTURE_2D ? view.t[8].image : NULL;
     bool copied = d && ((shot.on && shot.of == d) || reads(p, d));
-    if (copied && (shot.of != d || shot.version != d->version)) shot_take(d);
+    if (copied && reads(p, d)) {
+        const bool direct = can_look && !depth_written();
+        if (direct != shot.direct) { shot.direct = direct; epoch++; }
+        if (!direct && (shot.of != d || shot.version != d->version)) shot_take(d);
+        else if (shot.of != d) { shot.of = d; shot.version = d->version - 1; }
+    }
     if (shot.on != copied) { shot.on = copied; epoch++; }
     if (shared && !other) for (int i = 0; i < 9; i++) if (!t[i].image && view.t[i].image && ((i == 8 && copied) || !reads(p, view.t[i].image))) { t[i] = view.t[i]; view.spare = true; }
     if (writes != view.writes) changed |= BLEND;
@@ -873,7 +919,9 @@ static bool light_waits(const Program *p) {
     if (!image || !image->drawn) return false;
     if (image->asked + 1 < frame) image->since = frame;
     image->asked = frame;
-    return image->since != frame && level < 14 && image->made[level] && (frame + image->number) % lights_every;
+    if (image->since == frame || level >= 14 || !image->made[level] || !((frame + image->number) % lights_every)) return false;
+    image->checked = write_clock;              // see already_drawn
+    return true;
 }
 // Whether every color target holds the result of exactly this draw.
 static bool already_drawn(const Program *p, u64_t signature) {
@@ -886,9 +934,13 @@ static bool already_drawn(const Program *p, u64_t signature) {
         if (!image || !image->drawn || level >= 14 || image->made[level] != signature) return false;
         any = true;
     }
+    // As good as drawn now: what the game wrote there before, as when it clears the light's for the next character, doesn't count.
+    for (u32 i = 0; i < 8; i++) if (p->pixel.targets >> i & 1 && S.has_color[i] && S.masks >> (i * 4) & 15) { Surface s; surface_read(&s, S.color[i]); if (s.image) image_find(&s, true)->checked = write_clock; }
     return any;
 }
 
+// BOTTOM=<n>: the GamePad's picture is drawn all the same, every nth time, for the lower of two screens.
+static u32 bottom_every; static Image *bottom; static bool bottom_drew, bottom_fresh, bottom_tv, bottom_menu;   // tv: it was drawn over the TV's picture, as the menus do
 static u32 gamepad;                            // the target shown on the GamePad, which we leave out
 static void draw_now(const Combination *k, const Indices *i, u32 mode, u32 base, u32 instances);
 static int scenery_draw(const Combination *k, const Indices *i, u32 mode, u32 base, u32 instances);   // how many parts it drew; -1: draw it as it is
@@ -924,33 +976,29 @@ static const char *model_of(u32 at) {
     }
     return name;
 }
-extern bool background;                        // native.c
-// What the "Background" setting leaves out: only to look at, and many small draws each.
-static bool only_background(u32 at) {
-    static const char *const names[] = {"FcGallery", "FcClown", "CmnGroupAndience", "CmnGroupToad", "CmnToad", "CmnYoshi", "CmnHeyho", "CmnNokonoko", "PitToad", "PitToadW", "PitToadWro", "SnorkelToad", "SpaceToad", "RelayCar", "JugemObj"};
-    const char *name = model_of(at);
-    for (u32 i = 0; *name && i < sizeof names / sizeof *names; i++) if (!strcmp(name, names[i])) return true;
-    return false;
-}
+extern bool background; bool only_background(const char *name);   // native.c
 static u32 shadows = 2, glow_every = 1; static bool glow = true;       // settings
 static void target_clear(Image *i, u32 level, u32 layer, const float *rgba, float z, u32 stencil, u32 what);   // what: 1 depth, 2 stencil
 static void draw(u32 mode, u32 n, u32 type, u32 from, u32 base, u32 instances) {
     count.draws++; shape_draws++;
     soon(&indices[mixed(from, n) >> 20]);
-    if (!S.rasterize || S.stream_out || (gamepad && be(S.color[0] + 9) == gamepad) || !((mode >= 1 && mode <= 6) || (mode >= 0x12 && mode <= 0x14)) || !n) { count.skipped++; return; }
+    const bool pad = gamepad && be(S.color[0] + 9) == gamepad, pad_out = pad && (!bottom_every || pictures % bottom_every); bottom_drew |= pad && !pad_out;
+    if (!S.rasterize || S.stream_out || pad_out || !((mode >= 1 && mode <= 6) || (mode >= 0x12 && mode <= 0x14)) || !n) { count.skipped++; return; }
     static Combination *k; static const Program *current;
     if (changed & PROGRAM || !k || k->used != frame || (steady ? dims_changed : (units_changed[0] & k->textures[0]) | (units_changed[1] & k->textures[1]))) { Combination *was = k; dims_changed = false; leave_out = can_wait && (n == 4 || n > 6) && (!S.has_color[0] || be(S.color[0] + 1) >= 1280); k = combination_get(); leave_out = false; if (k != was) changed |= VERTICES; }
     if (!k) { count.skipped++; return; }
     const Program *p = k->program;
+    if (pad) for (u32 left = p->pixel.textures; left; left &= left - 1) { const u32 *w = S.textures[1][__builtin_ctz(left)].w; bottom_tv |= be(w + 1) == 1280 && be(w + 2) == 720; }
     u64_t signature = draw_signature(k, mode, n, type, from, base);
     if (signature && (already_drawn(p, signature) || light_waits(p))) { count.reused++; return; }
     if (!(changed & TARGETS) && (p != current || units_changed[0] | units_changed[1]) && reads_watched(p)) changed |= TARGETS;
+    if (shot.on && shot.direct && depth_written()) changed |= TARGETS;
     if (p != current) { if (!current || current->pixel.targets != p->pixel.targets) changed |= TARGETS; blocks_changed[0] = blocks_changed[1] = 0x1ffff; current = p; }
     if (changed & TARGETS) { float was = view.k, wy = view.ky; u32 w = view.width, h = view.height; targets_bind(p); changed |= view.k != was || view.ky != wy ? VIEW | OURS : w != view.width || h != view.height ? VIEW : 0; }
     if (!view.good) { changed &= ~PROGRAM; count.skipped++; return; }
     static u32 last_frame;
     if (last_frame != frame) { last_frame = frame; blocks_changed[0] = blocks_changed[1] = 0x1ffff; changed |= OURS | VERTICES; }
-    if (!background && only_background(from)) return;
+    if (!background && only_background(model_of(from))) return;
     // The game draws most things twice: depth and normals first, then only what is at that very
     // depth. Small things are left out of the first; they write their depth in the second.
     static int few = -1; if (few < 0) few = getenv("PRE") ? atoi(getenv("PRE")) : 3000;
@@ -983,6 +1031,10 @@ static void draw(u32 mode, u32 n, u32 type, u32 from, u32 base, u32 instances) {
         if (decided != pictures) { decided = pictures; rests = drew && pictures - drew < glow_every; if (!rests) drew = pictures; }
         if (rests && view.t[0].image->drawn) { count.reused++; return; }   // all of it: some steps start anew what later ones add to
     }
+    { static int note = -1; if (note < 0) note = getenv("TEXLOG") != NULL;   // TEST
+      if (note && view.t[0].image && (view.t[0].image->s.format & 63) == 0x1e) { static u64_t seen[64]; static u32 many, times; times++; u32 k = 0; while (k < many && seen[k] != p->key) k++;
+          if (k == many && many < 64) { seen[many++] = p->key; fprintf(stderr, "INTO %08x %ux%u by %016llx picture %u n %u\n", view.t[0].image->s.image, view.width, view.height, (unsigned long long)p->key, pictures, n); }
+          if (!(times % 200)) fprintf(stderr, "INTO times %u picture %u\n", times, pictures); } }
     if (!(view.writes & 255) && view.t[8].image) {
         const Image *d = view.t[8].image; static u32 seen[16], many;
         u32 id = d->s.width << 16 | d->s.height, i = 0; while (i < many && seen[i] != id) i++;
@@ -1140,7 +1192,7 @@ static void render_command(const u32 *words) {
     case OP_CopySurface: copy(w); break;
     case OP_Shape: shape_set(v); break;
     case OP_Picture: picture_draw(v, be(w + 1), w + 2); break;
-    case OP_CopyColorBufferToScanBuffer: { joined_draw(); Surface s; surface_read(&s, w); if (be(w + COLOR_BUFFER) == 4) gamepad = s.image; else if (be(w + COLOR_BUFFER) == 1) { screen = image_find(&s, true); epoch++; pictures++; if (screen) screen->tv = true; frame++; const u32 most = idle_most(); if (most) { images_trim(most); buffers_trim(most); } if (pictures % 300 == 0) gpu_trim(); } break; }
+    case OP_CopyColorBufferToScanBuffer: { joined_draw(); Surface s; surface_read(&s, w); if (be(w + COLOR_BUFFER) == 4) { gamepad = s.image; if (bottom_drew) { bottom = image_find(&s, true); bottom_fresh = bottom; bottom_menu = bottom_tv; bottom_drew = bottom_tv = false; } } else if (be(w + COLOR_BUFFER) == 1) { screen = image_find(&s, true); epoch++; pictures++; if (screen) screen->tv = true; frame++; const u32 most = idle_most(); if (most) { images_trim(most); buffers_trim(most); } if (pictures % 300 == 0) gpu_trim(); } break; }
     }
 }
 

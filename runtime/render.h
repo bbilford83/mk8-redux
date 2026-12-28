@@ -14,7 +14,7 @@ typedef struct {
     void (*stats)(char *out, size_t size);
     void (*picture)(const u32 *pixels, u32 width, u32 height);   // the menu's instead of the game's, on the screen; NULL if it can't
     void (*settings)(void);                    // reads those again that may change while it runs
-    void (*corner)(const u32 *pixels, u32 width, u32 height);    // over the game's from now on; NULL: none
+    void (*corner)(int left, const u32 *pixels, u32 width, u32 height);   // over the game's from now on; NULL: none
     bool (*state)(bool save);                  // writes the drawn pictures to a state, or reads them; NULL if it can't
     void (*begin)(void);                       // after show, before anything else: may wait for the GPU
 } Renderer;

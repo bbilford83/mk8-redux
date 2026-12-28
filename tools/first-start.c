@@ -112,6 +112,7 @@ static void screen_open(void) {
     if (pictures || tools) return;
     if (!panel_open(&screen)) return;
     for (int i = 0; i < 2; i++) {
+        if (screen.fd[i] < 0) { pixels[i] = screen.at[i] = malloc(screen.size); continue; }
         struct drm_mode_map_dumb m = {.handle = handles[i]};
         void *p = ask(DRM_IOCTL_MODE_MAP_DUMB, &m) ? mmap(NULL, screen.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (off_t)m.offset) : MAP_FAILED;
         if (p == MAP_FAILED) { fail("can't draw on the screen"); return; }
@@ -188,15 +189,15 @@ static void step_draw(void) {
     char line[100], under[100]; const double since = now() - step.from; const float part = step.all ? (float)step.done / (float)step.all : 0;
     if (step.all && step.unit) snprintf(line, sizeof line, "%s %llu of %llu%s", step.name, (unsigned long long)step.done, (unsigned long long)step.all, step.unit);
     else if (step.all) snprintf(line, sizeof line, "%s %u %%", step.name, (u32)(part * 100)); else snprintf(line, sizeof line, "%s", step.name);
-    int n = snprintf(under, sizeof under, "Step %d of 3", step.number);
+    int n = step.number ? snprintf(under, sizeof under, "Step %d of 3", step.number) : 0; *(under + n) = 0;
     if (step.from && step.done > step.then && step.done < step.all && since >= 3) {
         const u32 left = (u32)(since * (double)(step.all - step.done) / (double)(step.done - step.then)) + 1;
-        snprintf(under + n, sizeof under - (size_t)n, left >= 60 ? ", about %u min left" : ", about %u s left", left >= 60 ? (left + 59) / 60 : left);
+        snprintf(under + n, sizeof under - (size_t)n, left >= 60 ? "%sbout %u min left" : "%sbout %u s left", n ? ", a" : "A", left >= 60 ? (left + 59) / 60 : left);
     }
     page();
-    middle(BIG, "Installing Mario Kart 8", H / 2 - 40, TEXT);
+    middle(BIG, step.number ? "Installing Mario Kart 8" : "Updating MK8 Redux", H / 2 - 40, TEXT);
     fill(W / 5, H / 2, W * 4 / 5, H / 2 + 10, LINE); fill(W / 5, H / 2, W / 5 + (int)((float)(W * 3 / 5) * (part > 1 ? 1 : part)), H / 2 + 10, TEXT);
-    middle(SMALL, line, H / 2 + 22, DIM); middle(SMALL, under, H / 2 + 44, DIM); middle(SMALL, "This only happens once. Progress is saved if you cancel.", H / 2 + 80, DIM); middle(SMALL, "B  Cancel", H / 2 + 112, TEXT);
+    middle(SMALL, line, H / 2 + 22, DIM); middle(SMALL, under, H / 2 + 44, DIM); if (step.number) middle(SMALL, "This only happens once. Progress is saved if you cancel.", H / 2 + 80, DIM); middle(SMALL, "B  Cancel", H / 2 + 112, TEXT);
     present();
 }
 
@@ -345,6 +346,34 @@ static int remove_one(const char *path, const struct stat *s, int kind, struct F
 
 // --- all of it ---
 
+// A newer MK8 Redux that engine/update.sh found on an earlier start. True: it's in place, and the next start is its.
+static void update_line(char *line) { unsigned long long a, b; if (sscanf(line, "%llu %llu", &a, &b) == 2) step_count(a, b); else snprintf(problem, sizeof problem, "%s", line); }
+static bool update_offer(void) {
+    char new[40], skip[40], have[40], s[80]; Fault f = {0};
+    new[strcspn(file_read(".update/version", new, sizeof new), "\n")] = skip[strcspn(file_read(".update/skip", skip, sizeof skip), "\n")] = have[strcspn(file_read("engine/VERSION", have, sizeof have), "\n")] = 0;
+    if (!*new || !strcmp(new, skip) || !strcmp(new, have)) return false;
+    screen_open(); keys_start();
+    snprintf(s, sizeof s, "MK8 Redux %s is available", new); said(&f, s, "Your game, saves and settings are kept.", "", "");
+    const u32 k = fault_show(&f, "A  Update     B  Not now     X  Skip this version");
+    if (k == PAD_X) { FILE *o = fopen(".update/skip", "w"); if (o) { fprintf(o, "%s\n", new); fclose(o); } }
+    if (k != PAD_A) return false;
+    for (;;) {
+        const char *const what[] = {"/bin/sh", "engine/update.sh", "fetch", NULL};
+        *problem = 0; step.name = NULL; step_begin(0, "Downloading update", " MB");
+        const int status = run(what, update_line, true);
+        if (status == STOPPED) return false;
+        if (!status && !rename("engine", ".update/old")) {
+            if (!rename(".update/new/MK8 Redux/engine", "engine")) break;
+            snprintf(problem, sizeof problem, "%s", strerror(errno)); rename(".update/old", "engine");
+        }
+        fault_of(&f, status, ""); if (!strcmp(f.title, "Installation failed") || !strcmp(f.title, "Game file is damaged")) said(&f, "Update failed", problem, "", "");
+        if (fault_show(&f, "A  Retry     B  Play") != PAD_A) return false;
+    }
+    if (there("../MK8 Redux.sh")) rename(".update/new/MK8 Redux.sh", "../MK8 Redux.sh");
+    remove(".update/version"); sync();
+    said(&f, "Update installed", "Open MK8 Redux again to start the new version.", "", ""); fault_show(&f, "A  OK");
+    return true;
+}
 typedef enum { ALL_SET, AGAIN, QUIT } Went;
 static Went code_make(const char *given) {
     if (given) { games_n = 0; game_add(given); }
@@ -400,9 +429,11 @@ int main(int argc, char **argv) {
     pictures = getenv("PICTURES");
     setvbuf(stderr, NULL, _IOLBF, 0); atexit(child_end); signal(SIGPIPE, SIG_IGN);
     mkdir("game", 0755); mkdir("shaders", 0755);
+    if (!tools && update_offer()) return 0;
     bool code = code_there(), shaders = shaders_there();
     if (!code || !shaders) {
-        screen_open(); keys_start();
+        if (!on_panel) screen_open();
+        keys_start();
         for (int k; !tools && (k = draining()) < STARTS;) {
             Fault f = {0}; char s[60]; snprintf(s, sizeof s, "Battery level: %d %%", k); said(&f, "Battery too low", s, "At least 20 % or a charger is required.", "");
             if (fault_show(&f, "A  Retry     B  Quit") != PAD_A) return 0;

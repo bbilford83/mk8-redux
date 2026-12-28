@@ -1,0 +1,373 @@
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -391,6 +391,28 @@
+ 
+ #define PANVK_MAX_FAU_RUNS 64
+ 
++/* What a fragment shader computes from push constants alone is the same for every pixel: it is
++ * computed once per draw on the CPU and pushed (panvk_once_*). A source is a dword of the push
++ * constants, a literal or an earlier op. */
++#define PANVK_ONCE_BASE        0x8000   /* .base of a load of a result, before packing */
++#define PANVK_ONCE_LITERAL     0x4000
++#define PANVK_ONCE_OP          0x8000
++#define PANVK_MAX_ONCE_OPS     128
++#define PANVK_MAX_ONCE_VALUES  48
++
++struct panvk_once_op {
++   uint16_t op;
++   uint8_t bits, srcs;
++   uint16_t src[3];
++};
++
++struct panvk_once_info {
++   uint16_t op_count, literal_count, result_count;
++   uint16_t results[PANVK_MAX_ONCE_VALUES];   /* ops */
++   uint32_t literals[PANVK_MAX_ONCE_VALUES];
++   struct panvk_once_op ops[PANVK_MAX_ONCE_OPS];
++};
++
+ struct panvk_shader_fau_info {
+    BITSET_DECLARE(used_sysvals, MAX_SYSVAL_FAUS);
+    BITSET_DECLARE(used_push_consts, MAX_PUSH_CONST_FAUS);
+@@ -404,6 +426,7 @@
+    bool has_runs;
+    uint8_t run_counts[3];
+    struct panvk_fau_run runs[PANVK_MAX_FAU_RUNS];
++   struct panvk_once_info once;
+ };
+ 
+ struct panvk_shader_desc_info {
+--- a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+@@ -7,6 +7,9 @@
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_entrypoints.h"
+ 
++#include "nir.h"
++#include "nir_constant_expressions.h"
++
+ /* the words of src whose bits are set, in order, a run of set bits at a time */
+ static uint32_t
+ copy_set_words(uint64_t *dst, const uint64_t *src, const BITSET_WORD *set,
+@@ -40,6 +43,43 @@
+    return dst;
+ }
+ 
++static void
++once_run(const struct panvk_once_info *once, const uint32_t *push, uint32_t *out)
++{
++   nir_const_value v[PANVK_MAX_ONCE_OPS];
++
++   for (unsigned i = 0; i < once->op_count; i++) {
++      const struct panvk_once_op *op = &once->ops[i];
++      nir_const_value in[3], *src[3];
++
++      for (unsigned s = 0; s < op->srcs; s++) {
++         const unsigned at = op->src[s];
++         if (at & PANVK_ONCE_OP)
++            in[s] = v[at & ~PANVK_ONCE_OP];
++         else
++            in[s].u64 = at & PANVK_ONCE_LITERAL ? once->literals[at & ~PANVK_ONCE_LITERAL] : push[at];
++         src[s] = &in[s];
++      }
++
++      v[i].u64 = 0;
++      switch (op->op) {
++      case nir_op_fmul:
++         v[i].f32 = in[0].f32 * in[1].f32;
++         break;
++      case nir_op_fadd:
++         v[i].f32 = in[0].f32 + in[1].f32;
++         break;
++      default: {
++         uint16_t poison = 0;
++         nir_eval_const_opcode(op->op, &v[i], &poison, 1, op->bits, src, 0);
++      }
++      }
++   }
++
++   for (unsigned i = 0; i < once->result_count; i++)
++      out[i] = v[once->results[i]].u32;
++}
++
+ static VkResult
+ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+                       const struct panvk_shader_variant *shader,
+@@ -121,6 +161,11 @@
+                                    shader->fau.used_push_consts,
+                                    MAX_PUSH_CONST_FAUS);
+       }
++      if (shader->fau.once.result_count) {
++         once_run(&shader->fau.once, (const uint32_t *)push_consts,
++                  (uint32_t *)(repeat_faus + fau_idx));
++         fau_idx += DIV_ROUND_UP(shader->fau.once.result_count, 2);
++      }
+       assert(fau_idx <= shader->fau.total_count);
+ 
+       pan_fau_foreach_imm(fau, i) {
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -789,6 +789,8 @@
+    struct collect_push_constant_ctx *ctx = data;
+    struct panvk_shader_variant *shader = ctx->shader;
+    uint32_t base = nir_intrinsic_base(intr);
++   if (base >= PANVK_ONCE_BASE)
++      return true;
+    bool is_sysval = base >= SYSVALS_PUSH_CONST_BASE;
+    uint32_t offset, size;
+ 
+@@ -870,11 +872,19 @@
+    unsigned base = nir_intrinsic_base(intr);
+    bool is_sysval = base >= SYSVALS_PUSH_CONST_BASE;
+ 
++   b->cursor = nir_before_instr(&intr->instr);
++
++   if (base >= PANVK_ONCE_BASE) {
++      const unsigned first = shader->fau.sysval_count + BITSET_COUNT(shader->fau.used_push_consts);
++      nir_src_rewrite(&intr->src[0], nir_imm_int(b, first * FAU_WORD_SIZE + nir_src_as_uint(intr->src[0])));
++      nir_intrinsic_set_base(intr, 0);
++      nir_intrinsic_set_range(intr, 0);
++      return true;
++   }
++
+    if (is_sysval)
+       base -= SYSVALS_PUSH_CONST_BASE;
+ 
+-   b->cursor = nir_before_instr(&intr->instr);
+-
+    bool cold = false;
+    if (!is_sysval) {
+       if (nir_src_is_const(intr->src[0])) {
+@@ -974,6 +984,204 @@
+    return true;
+ }
+ 
++enum { ONCE_NO, ONCE_SOURCE, ONCE_ALU };   /* ONCE_SOURCE: a constant or push constant */
++
++struct once_ctx {
++   struct panvk_once_info *once;
++   uint8_t *kind;       /* per def */
++   uint16_t *op_of;     /* per def, + 1 */
++};
++
++static bool
++once_can(const struct once_ctx *ctx, nir_alu_instr *alu)
++{
++   const nir_op_info *info = &nir_op_infos[alu->op];
++
++   if (alu->def.num_components != 1 || info->num_inputs > 3 || info->output_size > 1 ||
++       (alu->def.bit_size != 32 && alu->def.bit_size != 1))
++      return false;
++
++   for (unsigned s = 0; s < info->num_inputs; s++) {
++      const unsigned bits = nir_src_bit_size(alu->src[s].src);
++      if (info->input_sizes[s] > 1 || (bits != 32 && bits != 1) ||
++          ctx->kind[alu->src[s].src.ssa->index] == ONCE_NO)
++         return false;
++   }
++   return true;
++}
++
++/* These cost nothing where the value is used. */
++static bool
++once_free(nir_op op)
++{
++   return op == nir_op_mov || op == nir_op_fneg || op == nir_op_fabs;
++}
++
++static int
++once_emit(struct once_ctx *ctx, nir_scalar s)
++{
++   struct panvk_once_info *once = ctx->once;
++   nir_instr *instr = nir_def_instr(s.def);
++
++   if (instr->type == nir_instr_type_load_const) {
++      const uint32_t value = s.def->bit_size == 1 ? nir_scalar_as_bool(s) : nir_scalar_as_uint(s);
++      unsigned i = 0;
++      while (i < once->literal_count && once->literals[i] != value)
++         i++;
++      if (i == PANVK_MAX_ONCE_VALUES)
++         return -1;
++      if (i == once->literal_count)
++         once->literals[once->literal_count++] = value;
++      return PANVK_ONCE_LITERAL | i;
++   }
++
++   if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++      return (nir_intrinsic_base(load) + nir_src_as_uint(load->src[0])) / 4 + s.comp;
++   }
++
++   if (ctx->op_of[s.def->index])
++      return PANVK_ONCE_OP | (ctx->op_of[s.def->index] - 1);
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   const nir_op_info *info = &nir_op_infos[alu->op];
++   struct panvk_once_op op = {.op = alu->op, .srcs = info->num_inputs};
++
++   /* as nir_opt_constant_folding finds it */
++   if (!nir_alu_type_get_type_size(info->output_type))
++      op.bits = alu->def.bit_size;
++   for (unsigned i = 0; i < info->num_inputs; i++) {
++      if (!op.bits && !nir_alu_type_get_type_size(info->input_types[i]))
++         op.bits = nir_src_bit_size(alu->src[i].src);
++      const int src = once_emit(ctx, nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]));
++      if (src < 0)
++         return -1;
++      op.src[i] = src;
++   }
++   if (!op.bits)
++      op.bits = 32;
++   if (once->op_count == PANVK_MAX_ONCE_OPS)
++      return -1;
++   once->ops[once->op_count] = op;
++   ctx->op_of[s.def->index] = ++once->op_count;
++   return PANVK_ONCE_OP | (once->op_count - 1);
++}
++
++static bool
++once_need(nir_src *src, void *needed)
++{
++   BITSET_SET((BITSET_WORD *)needed, src->ssa->index);
++   return true;
++}
++
++static void
++compute_once(nir_shader *nir, struct panvk_shader_variant *shader)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT || !debug_get_bool_option("PANVK_ONCE", true))
++      return;
++
++   bool progress;
++   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   if (debug_get_bool_option("PANVK_REGROUP", true))
++      NIR_PASS(_, nir, nir_opt_reassociate_loop,
++               nir_reassociate_cse_heuristic | nir_reassociate_scalar_math);
++   do {
++      progress = false;
++      NIR_PASS(progress, nir, nir_opt_copy_prop);
++      NIR_PASS(progress, nir, nir_opt_dce);
++      NIR_PASS(progress, nir, nir_opt_cse);
++      NIR_PASS(progress, nir, nir_opt_algebraic);
++      NIR_PASS(progress, nir, nir_opt_constant_folding);
++   } while (progress);
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_index_ssa_defs(impl);
++
++   struct once_ctx ctx = {
++      .once = &shader->fau.once,
++      .kind = calloc(impl->ssa_alloc, 1),
++      .op_of = calloc(impl->ssa_alloc, sizeof(uint16_t)),
++   };
++   BITSET_WORD *needed = calloc(BITSET_WORDS(impl->ssa_alloc), sizeof(BITSET_WORD));
++   BITSET_DECLARE(push, MAX_PUSH_CONST_FAUS) = {0};
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_load_const) {
++            nir_load_const_instr *load = nir_instr_as_load_const(instr);
++            if (load->def.bit_size == 32 || load->def.bit_size == 1)
++               ctx.kind[load->def.index] = ONCE_SOURCE;
++         } else if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++            if (load->intrinsic != nir_intrinsic_load_push_constant ||
++                nir_intrinsic_base(load) >= SYSVALS_PUSH_CONST_BASE ||
++                !nir_src_is_const(load->src[0]))
++               continue;
++            const unsigned at = nir_intrinsic_base(load) + nir_src_as_uint(load->src[0]);
++            const unsigned size = load->def.bit_size / 8 * load->def.num_components;
++            BITSET_SET_RANGE(push, at / FAU_WORD_SIZE, (at + size - 1) / FAU_WORD_SIZE);
++            if (load->def.bit_size == 32 && !(at & 3))
++               ctx.kind[load->def.index] = ONCE_SOURCE;
++         } else if (instr->type == nir_instr_type_alu && once_can(&ctx, nir_instr_as_alu(instr))) {
++            ctx.kind[nir_instr_as_alu(instr)->def.index] = ONCE_ALU;
++         }
++      }
++   }
++
++   /* From the end: which of them something else reads. */
++   nir_foreach_block_reverse(block, impl) {
++      nir_if *nif = nir_block_get_following_if(block);
++      if (nif)
++         BITSET_SET(needed, nif->condition.ssa->index);
++      nir_foreach_instr_reverse(instr, block) {
++         if (instr->type == nir_instr_type_alu) {
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (ctx.kind[alu->def.index] == ONCE_ALU) {
++               if (!BITSET_TEST(needed, alu->def.index))
++                  continue;
++               if (alu->def.bit_size == 32 && !once_free(alu->op))
++                  continue;
++               ctx.kind[alu->def.index] = ONCE_NO;   /* stays */
++            }
++         }
++         nir_foreach_src(instr, once_need, needed);
++      }
++   }
++
++   /* Room next to the push constants, some of it for immediates. */
++   const int room = 2 * (FAU_WORD_COUNT - 10 - (int)BITSET_COUNT(push) - (int)BITSET_COUNT(shader->fau.used_sysvals));
++   nir_builder b = nir_builder_create(impl);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++         nir_def *def = &nir_instr_as_alu(instr)->def;
++         if (def->index >= impl->ssa_alloc || ctx.kind[def->index] != ONCE_ALU ||
++             !BITSET_TEST(needed, def->index))
++            continue;
++         if (ctx.once->result_count >= PANVK_MAX_ONCE_VALUES || ctx.once->result_count >= room)
++            break;
++         const int op = once_emit(&ctx, nir_get_scalar(def, 0));
++         if (op < 0)
++            continue;
++         b.cursor = nir_after_instr(instr);
++         nir_def *load = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4 * ctx.once->result_count),
++                                                .base = PANVK_ONCE_BASE, .range = 4 * PANVK_MAX_ONCE_VALUES);
++         ctx.once->results[ctx.once->result_count++] = op & ~PANVK_ONCE_OP;
++         nir_def_rewrite_uses(def, load);
++      }
++   }
++
++   free(ctx.kind);
++   free(ctx.op_of);
++   free(needed);
++   nir_progress(true, impl, nir_metadata_control_flow);
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_opt_cse);
++}
++
+ static void
+ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
+ {
+@@ -998,6 +1206,8 @@
+       NIR_PASS(progress, nir, nir_opt_constant_folding);
+    } while (progress);
+ 
++   compute_once(nir, shader);
++
+    /* We always reserve the 4 blend constant words for fragment shaders,
+     * because we don't know the blend configuration at this point, and
+     * we might end up with a blend shader reading those blend constants. */
+@@ -1017,7 +1227,7 @@
+             nir_metadata_all, &ctx);
+ 
+    /* A few words are left for the immediates the compiler promotes. */
+-   const unsigned capacity = FAU_WORD_COUNT - 4;
++   const unsigned capacity = FAU_WORD_COUNT - 4 - DIV_ROUND_UP(shader->fau.once.result_count, 2);
+    if (BITSET_COUNT(shader->fau.used_sysvals) + BITSET_COUNT(shader->fau.used_push_consts) >
+        capacity) {
+       shader_use_sysval(shader, common, push_uniforms);
+@@ -1037,7 +1247,8 @@
+    shader->fau.sysval_count = BITSET_COUNT(shader->fau.used_sysvals);
+    assert(shader->fau.sysval_count <= capacity && "too many sysval FAUs");
+    shader->fau.total_count =
+-      shader->fau.sysval_count + BITSET_COUNT(shader->fau.used_push_consts);
++      shader->fau.sysval_count + BITSET_COUNT(shader->fau.used_push_consts) +
++      DIV_ROUND_UP(shader->fau.once.result_count, 2);
+    assert(shader->fau.total_count <= FAU_WORD_COUNT &&
+           "asking for more FAUs than the hardware has to offer");
+ 

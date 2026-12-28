@@ -183,7 +183,7 @@ NOTHING(proc_ui_ProcUIRegisterCallback) NOTHING(proc_ui_ProcUIShutdown)
 
 // The GamePad, with the handheld's buttons and sticks (pad.c).
 // MASH=1 taps A about once a second instead, for tests.
-u32 pad_read(float sticks[4]);
+u32 pad_read(float sticks[4]); bool pad_touch(u32 *x, u32 *y);
 FN(vpad_VPADRead) {
     KEPT static u32 held;
     u32 out = A(1), error = A(3), hold = 0;
@@ -193,7 +193,14 @@ FN(vpad_VPADRead) {
     lag_read = lag_clock();
     static int mash = -1;
     if (mash < 0) mash = getenv("MASH") != NULL;
-    if (mash) hold = ticks() / (TICKS / 10) % 10 < 2 ? 0x8000 : 0;
+    static const char *keys; if (mash && !keys) keys = getenv("KEYS") ? getenv("KEYS") : "";   // TEST: a button a tap instead, one every 0.8 s from picture KEYS_FROM on, then A again; '.' is none
+    if (mash && *keys) {
+        static u64 from; u64 f, d, v; gx2_counts(&f, &d, &v); const u64 now = ticks() / (TICKS / 10);
+        if (!from && f >= (u64)atoi(getenv("KEYS_FROM"))) from = now;
+        const u64 n = from ? (now - from) / 8 : 0, long_ = strlen(keys);
+        if (from && n < long_) { static const char known[] = "ABXYLRUD"; const char *at = strchr(known, keys[n]); if (at && (now - from) % 8 < 3) hold = (u32[]){0x8000, 0x4000, 0x2000, 0x1000, 0x800, 0x400, 0x200, 0x100}[at - known]; static u64 said; if (said != n) { said = n; fprintf(stderr, "KEY %c after picture %llu\n", keys[n], (unsigned long long)f); } }
+        else hold = now % 10 < 2 ? 0x8000 : 0;
+    } else if (mash) hold = ticks() / (TICKS / 10) % 10 < 2 ? 0x8000 : 0;
     else {
         union { float f[4]; u32 bits[4]; } sticks;
         hold = pad_read(sticks.f);
@@ -202,8 +209,17 @@ FN(vpad_VPADRead) {
     { static int say = -1; if (say < 0) say = getenv("PRESSES") != NULL; u64 f, d, v; if (say && hold != held) { gx2_counts(&f, &d, &v); fprintf(stderr, "PRESS %x after picture %llu\n", hold, (unsigned long long)f); } }   // TEST
     S32(out, hold); S32(out + 4, hold & ~held); S32(out + 8, held & ~hold);
     held = hold;
+    static int touch = -1; if (touch < 0) touch = setting_on("BOTTOM");
+    if (touch) {                               // as it is, and twice smoothed: x, y, down, what isn't valid
+        u32 x, y; bool down = pad_touch(&x, &y);
+        static int tx = -1, ty; if (tx < 0 && (!getenv("TOUCH_TEST") || sscanf(getenv("TOUCH_TEST"), "%d,%d", &tx, &ty) != 2)) tx = 0;   // TEST: a tap there every 8 s
+        if (tx > 0) { x = (u32)tx; y = (u32)ty; down = ticks() / (TICKS / 10) % 80 < 2; }
+        for (u32 k = out + 0x52; k < out + 0x6a; k += 8) { S16(k, (u16)x); S16(k + 2, (u16)y); S16(k + 4, down); S16(k + 6, down ? 0 : 3); }
+    }
     RET(1);
 }
+// We give it in the picture's 1280x720 already.
+FN(vpad_VPADGetTPCalibratedPoint) { memmove(m + A(1), m + A(2), 8); }
 FN(padscore_WPADProbe) { if (A(1)) S32(A(1), 0xfd); RET(-1); }
 FN(padscore_KPADReadEx) { if (A(3)) S32(A(3), (u32)-2); RET(0); }
 
@@ -384,7 +400,7 @@ static void code_pages(void) {
     if (!at[1] || high <= low) return;
     code_moves(low, high - low, (end < high ? end : high) - low);
 }
-// The first time, and with other shaders or another driver, a process of its own fills the driver's cache: its memory and
+// The first time, and with other shaders, another driver or another handheld, a process of its own fills the driver's cache: its memory and
 // the screen are free again after it. If it fails the game does without, and makes them as it meets them.
 // With spirv.list no PC made the shaders ahead: then the handheld does that too, from the game's files (tools/makeshaders.c).
 static void prepare(char **argv) {
@@ -399,15 +415,18 @@ static void prepare(char **argv) {
         _exit(!shaders_prepare(memory, recipes, atoi(getenv("PREPARE")) > 1 ? make : NULL, prepare_picture));
     }
     snprintf(mark, sizeof mark, "%s/prepared", cache);
-    snprintf(now, sizeof now, "%lld %lld %lld %lld", (long long)r.st_size, (long long)r.st_mtime, (long long)d.st_size, (long long)d.st_mtime);
-    FILE *f = fopen(mark, "r"); if (f) { if (!fgets(was, sizeof was, f)) *was = 0; fclose(f); }
+    // Another handheld's GPU needs its own, also when the whole folder came from one that had them ready.
+    u32 model = 0; int c; FILE *f = fopen("/proc/device-tree/compatible", "r"); if (f) { while ((c = fgetc(f)) != EOF) model = model * 31 + (u32)c; fclose(f); }
+    snprintf(now, sizeof now, "%lld %lld %lld %lld %x", (long long)r.st_size, (long long)r.st_mtime, (long long)d.st_size, (long long)d.st_mtime, model);
+    f = fopen(mark, "r"); if (f) { if (!fgets(was, sizeof was, f)) *was = 0; fclose(f); }
     const bool same = !strcmp(was, now), make = !access(list, R_OK) && (!same || access(pack, R_OK));
     if (same && !make) return;
-    pid_t p; int status = 1; extern char **environ;
+    pid_t p; int status = 1; extern char **environ; const time_t from = time(NULL);
     setenv("PREPARE", make ? "2" : "1", 1);
     if (!posix_spawn(&p, "/proc/self/exe", NULL, NULL, argv, environ)) waitpid(p, &status, 0);
     unsetenv("PREPARE");
     if (status) fprintf(stderr, "shaders: getting them ready failed (%x)\n", status);
+    if (status && time(NULL) - from < 20) return;   // it never began: try again next time
     if ((f = fopen(mark, "w"))) { fputs(now, f); fclose(f); }
 }
 int main(int argc, char **argv) {

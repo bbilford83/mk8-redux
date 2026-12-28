@@ -8,7 +8,8 @@ works the same way.
 
 - A Linux handheld: an Anbernic RG DS with BananaOS is what I play on. An R36S or
   a similar one works too, but please read [this](#r36s-and-similar-handhelds)
-  first. The download is the same for all of them.
+  first. The download is the same for all of them. For Android there is an app, see
+  [C](#c-on-android).
 - Your own Mario Kart 8 for the Wii U, dumped from your own console: a `.wua`
   file, or a folder with `code` and `content` in it. It has to be the US version
   without updates.
@@ -19,7 +20,8 @@ works the same way.
 | You set it up on | Steps |
 |---|---|
 | the handheld itself | [A](#a-on-the-handheld) |
-| a Linux PC, which is faster | [B](#b-on-a-pc) |
+| a PC with Windows or Linux, which is faster | [B](#b-on-a-pc) |
+| an Android phone or handheld, to play on it | [C](#c-on-android) |
 
 If you're not sure, take A. If you already have MK8 Redux, you can go right to
 [updating](#updating) or [when something goes wrong](#if-something-goes-wrong).
@@ -64,13 +66,17 @@ Now go to [your first race](#your-first-race).
 ## B. On a PC
 
 You don't need to install anything else for this, just have about 5 GB free. There's
-no Windows or Mac version of the kit yet, use A then.
+no Mac version of the kit yet, use A then.
 
-1. Download `MK8_Redux_Kit-*version*-x86_64.AppImage` from the
+1. Download the kit from the
    [latest release](https://github.com/whovian64/mk8-redux/releases/latest).
-   It's under Assets.
-2. Open it. It sets itself up the first time. If nothing happens, right-click
-   the file, open Properties and tick "Allow executing file as program".
+   It's under Assets: `MK8_Redux_Kit-*version*-x86_64.exe` for Windows, or
+   `MK8_Redux_Kit-*version*-x86_64.AppImage` for Linux.
+2. Open it. It sets itself up the first time.
+   - If Windows says it protected your PC, click **More info**, then **Run
+     anyway**.
+   - If nothing happens on Linux, right-click the file, open Properties and
+     tick "Allow executing file as program".
 3. Drop your game on the window, or use **Add game…** for a `.wua` file and
    **Add a dumped folder…** for a folder.
 4. Click **Build** and let it finish. My PC takes less than a minute.
@@ -82,6 +88,32 @@ no Windows or Mac version of the kit yet, use A then.
 8. Open **MK8 Redux** under Ports.
 
 Now go to [your first race](#your-first-race).
+
+## C. On Android
+
+**This is new and hasn't been tried on many devices.** It needs Android 11 or
+newer, a 64-bit ARM chip and about 6 GB free, besides your game's own file.
+
+1. Download `mk8-redux-android-*version*.apk` from the
+   [latest release](https://github.com/whovian64/mk8-redux/releases/latest) and
+   open it. Android asks whether your browser or file manager may install apps.
+2. Open **MK8 Redux** and tap **Choose .wua file**. For a dumped folder tap
+   **Choose dumped folder**; Android then asks you to let the app manage all files.
+3. Let it finish. You can use other apps meanwhile, a notification shows how far it is.
+4. Tap **Play**.
+
+A gamepad works as on the handhelds. Without one there are buttons on the
+screen: the stick is where your left thumb comes down. **Back**, or **Menu** on
+the screen, opens the menu. Leaving the app opens it too, so the game waits.
+
+Shaders are still finished while you play, so the first time on each track
+stutters. The app keeps them for the next time.
+
+Saves, save states and `log.txt` are in `Android/data/io.github.mk8redux/files`,
+which a PC can read over USB. When a new version is
+out, the app's first page has an **Update** button. The first time, Android asks
+you to allow MK8 Redux to install apps. You can also open the new version's
+`.apk` yourself. If you uninstall the app, Android asks whether to keep its data: that's your saves and the game.
 
 ## The ports folder
 
@@ -141,10 +173,9 @@ A few settings to play around with:
 freeze the whole handheld.** If it freezes, hold the power button until it turns
 off. Save anything you have open in other games first.
 
-- Races run at about 14 to 23 fps for now, and the game itself slows down too.
-- 1 GB of memory is barely enough. In my last test a whole cup got to the end, then
-  the game ran out of memory and closed while it loaded the next one. Restart it
-  between cups, and save often.
+- Races average about 18 to 26 fps for now, and the game itself slows down too when it gets busy.
+- 1 GB of memory is barely enough. Whole cups got to the end in my last tests, but it
+  can still run out and close itself. Restart it between cups, and save often.
 - It needs about 500 MB more free on the card than the RG DS, while you play.
 - Similar handhelds, so others with the same RK3326 chip, aren't tested at all.
 - It starts with lower settings. **Settings > Racers > 8** helps the most.
@@ -154,7 +185,12 @@ it, please tell me how it goes!
 
 ## Updating
 
-On the handheld:
+If the handheld is connected to the internet, **MK8 Redux** looks for a new
+version on GitHub while you play. The next time you open it, it asks: **A**
+updates, **B** asks again next time and **X** skips that version. Your game,
+saves and settings stay. This works from version 0.2.0 on.
+
+Without internet, or from 0.1.0:
 
 1. Download the new `mk8-redux-handheld-*version*-aarch64.zip` and unzip it right
    into the [ports folder](#the-ports-folder), over what's there. Your saves stay.

@@ -36,14 +36,14 @@ bool setting_on(const char *name);
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-#define FUNCTIONS(F) F(DestroyShaderModule) F(CmdPushConstants) F(CreateQueryPool) F(CmdResetQueryPool) F(CmdBeginQuery) F(CmdEndQuery) F(GetQueryPoolResults) F(GetDeviceQueue) F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements) F(GetImageSubresourceLayout) F(AllocateMemory) F(BindImageMemory) F(CreateImageView) F(DestroyImageView) \
+#define FUNCTIONS(F) F(DestroyShaderModule) F(CmdPushConstants) F(CreateQueryPool) F(CmdWriteTimestamp) F(CmdResetQueryPool) F(CmdBeginQuery) F(CmdEndQuery) F(GetQueryPoolResults) F(GetDeviceQueue) F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements) F(GetImageSubresourceLayout) F(AllocateMemory) F(BindImageMemory) F(CreateImageView) F(DestroyImageView) \
     F(CreateBuffer) F(GetBufferMemoryRequirements) F(BindBufferMemory) F(MapMemory) F(CreateShaderModule) F(CreatePipelineLayout) F(CreateGraphicsPipelines) F(CreatePipelineCache) \
-    F(CreateCommandPool) F(ResetCommandPool) F(AllocateCommandBuffers) F(BeginCommandBuffer) F(EndCommandBuffer) F(CmdBeginRendering) F(CmdEndRendering) F(CmdBindPipeline) \
+    F(CreateCommandPool) F(DestroyCommandPool) F(ResetCommandPool) F(AllocateCommandBuffers) F(BeginCommandBuffer) F(EndCommandBuffer) F(CmdBeginRendering) F(CmdEndRendering) F(CmdBindPipeline) \
     F(CmdBindDescriptorSets) F(CmdBindVertexBuffers) F(CmdBindIndexBuffer) F(CmdDrawIndexed) F(CmdCopyImageToBuffer) F(CmdFillBuffer) F(CmdCopyBufferToImage) F(CmdCopyImage) F(CmdBlitImage) \
     F(CmdClearColorImage) F(CmdClearDepthStencilImage) F(CmdPipelineBarrier) F(CmdSetViewport) F(CmdSetScissor) F(CmdSetDepthBias) F(CmdSetBlendConstants) F(CmdSetStencilReference) \
-    F(CmdSetStencilCompareMask) F(CmdSetStencilWriteMask) F(QueueSubmit) F(CreateFence) F(GetFenceStatus) F(WaitForFences) F(ResetFences) F(CreateDescriptorSetLayout) F(CreateDescriptorPool) \
+    F(CmdSetStencilCompareMask) F(CmdSetStencilWriteMask) F(QueueSubmit) F(CreateFence) F(GetFenceStatus) F(WaitForFences) F(ResetFences) F(CreateDescriptorSetLayout) F(CreateDescriptorPool) F(ResetDescriptorPool) \
     F(AllocateDescriptorSets) F(FreeDescriptorSets) F(UpdateDescriptorSets) F(CreateSampler) F(DestroyBuffer) F(FreeMemory) \
-    F(DestroyPipeline) F(DestroyPipelineCache) F(DestroyPipelineLayout) F(DestroyDescriptorSetLayout)
+    F(DestroyPipeline) F(DestroyPipelineCache) F(GetPipelineCacheData) F(DestroyPipelineLayout) F(DestroyDescriptorSetLayout)
 #define F(n) static PFN_vk##n vk##n;
 FUNCTIONS(F)
 #undef F
@@ -57,6 +57,7 @@ static VkPipelineCache pipeline_cache;
 static u32 serials;
 static void check(VkResult r, const char *what) { if (r) { fprintf(stderr, "render: Vulkan error %d: %s\n", r, what); exit(1); } }
 #define CHECK(x) check(x, #x)
+#include "passes.h"
 
 // --- frames ---
 
@@ -65,14 +66,15 @@ static void check(VkResult r, const char *what) { if (r) { fprintf(stderr, "rend
 enum { TURNS = 3 };
 static u32 turns_used = 2;
 static u32 RING = 12 << 20, STAGING = 16 << 20;   // less where memory is short
-typedef struct { VkCommandPool pool; VkCommandBuffer loads, draws; VkFence fence; bool sent, loading; u32 ring, wides, staged, shown; uint64_t end; double at; } Turn;   // end: where its notes do; shown: its number at the panel; at: when the GPU got it
+typedef struct { VkCommandPool pool; VkCommandBuffer loads, draws; VkFence fence; bool sent, loading; u32 ring, wides, staged, shown, fed; uint64_t end; double at, made; } Turn;   // end: where its notes do; shown: its number at the panel; at: when the GPU got it; made: when its pool was
 static Turn turns[TURNS], *turn = turns;
+static struct { VkDescriptorPool pool; bool used; } own_sets[TURNS];   // see own_set
 static struct { VkBuffer buffer; u8 *memory; } ring, staging, zeros;
 static u32 uniform_align, ring_most, flushes, passes;
 static uint64_t covered;                       // pixels of the areas passes drew to
-static uint64_t shaded, triangles;                        // vertices the GPU was given
+static uint64_t fed_all, shaded, triangles;                        // vertices the GPU was given
 static bool pack_vertices = true;              // NO_PACK=1 turns it off, to compare
-static struct { VkPipeline pipeline; const Linked *program; VkDescriptorSet textures; VkBuffer indices; VkIndexType type; const struct Packed *packed; u32 base; bool part; } bound;   // part: only as many vertices as that draw needed
+static struct { VkPipeline pipeline; const Linked *program; VkDescriptorSet textures; VkBuffer indices; VkIndexType type; const struct Packed *packed; u32 base, stencil[2]; bool part, stenciled; } bound;   // part: only as many vertices as that draw needed; stenciled: stencil[] is set
 static struct { Target t[9]; bool set, active, looks; } pass;
 static bool unseen, unseen_by_vertices, unseen_copies;   // writes later reads must wait for
 
@@ -119,6 +121,12 @@ static void copied(void) { unseen = unseen_by_vertices = unseen_copies = true; }
 enum { COUNTS = 2048 };
 static struct { VkQueryPool pool; u32 n; Shape *of[COUNTS]; u32 at[COUNTS]; bool check[COUNTS]; } counts[TURNS];
 static u32 picture = 1;
+// Where memory is short a turn ends after so many vertices, as the driver keeps some 45 bytes for each until the turn is done.
+// The first pictures of Mount Wario have 5 million: after one with more than a million the next are cut smaller, others not at all.
+static u32 fed_most = 1000000;
+static void picture_fed(void) {
+    static u64_t was; const u64_t now = fed_all; fed_most = now - was > 1000000 ? 300000 : 1000000; was = now;
+}
 // Only what goes into the scene itself says whether a shape shows; one that also goes elsewhere always does.
 static bool shape_asks(void) {
     if (!shape || !(shape_word & SHAPE_ASK)) return false;
@@ -195,9 +203,26 @@ static void *player(void *unused) {
     }
     return NULL;
 }
+// How long the GPU really worked, for Resolution's Auto: on a phone the fence says when Android took the picture before.
+#ifdef __ANDROID__
+static VkQueryPool clocks; static double clock_tick;   // two of each turn: its start and its end; clock_tick: in ms
+static void clocks_open(float period) {
+    const VkQueryPoolCreateInfo c = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * TURNS};
+    if (period > 0 && !vkCreateQueryPool(device, &c, NULL, &clocks)) clock_tick = period / 1e6;
+}
+static float clocks_read(const Turn *turn, float other) {
+    static uint64_t last; uint64_t at[2];
+    if (!clock_tick || vkGetQueryPoolResults(device, clocks, (u32)(turn - turns) * 2, 2, sizeof at, at, 8, VK_QUERY_RESULT_64_BIT)) return other;
+    const uint64_t from = at[0] > last ? at[0] : last; last = at[1];
+    return at[1] > from ? (float)((double)(at[1] - from) * clock_tick) : 0;
+}
+#endif
 typedef struct { Turn *turn; bool loading; } Send;
 static void play_send(const void *q) {
     const Send *a = q; const VkCommandBuffer both[] = {a->turn->loads, a->turn->draws};
+#ifdef __ANDROID__
+    if (clock_tick) vkCmdWriteTimestamp(both[1], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, clocks, (u32)(a->turn - turns) * 2 + 1);
+#endif
     CHECK(vkEndCommandBuffer(both[0])); CHECK(vkEndCommandBuffer(both[1]));
     const VkSubmitInfo s = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = a->loading ? 2 : 1, .pCommandBuffers = a->loading ? both : both + 1};
     a->turn->at = lag_clock(); CHECK(vkQueueSubmit(queue, 1, &s, a->turn->fence));
@@ -286,12 +311,12 @@ static bool player_start(void) {
     pthread_t t; return notes && !pthread_create(&t, NULL, player, NULL);
 }
 
-enum { LONGEST = 4 };                          // steps between two pictures that others are made between; after more it's no movement
+enum { LONGEST = 4 };                          // refreshes between two pictures that others are made between; after more it's no movement
 // On the handheld's own screen: the presenter waits for a picture to be drawn
 // and shows it, so the drawing thread can go on.
 static struct {
     Panel p; bool on; Image image; VkBuffer buffers[PANEL_ALL]; VkImage direct[PANEL_ALL]; VkDeviceMemory memory[PANEL_ALL][2]; PFN_vkGetMemoryFdPropertiesKHR fds;   // fds: get's function for their memory's type
-    u32 given, done; struct { Turn *turn; uint64_t end; u32 buffer; double lag[LAG_POINTS]; bool between; u32 makes; uint8_t made[LONGEST - 1]; } of[TURNS];   // made: buffers with pictures between the one before and this one
+    u32 given, done; struct { Turn *turn; uint64_t end; u32 buffer; double lag[LAG_POINTS]; bool between; int bottom; u32 makes; uint8_t made[LONGEST - 1]; } of[TURNS];   // made: buffers with pictures between the one before and this one
     pthread_mutex_t lock; pthread_cond_t more;
 } panel = {.lock = PTHREAD_MUTEX_INITIALIZER, .more = PTHREAD_COND_INITIALIZER};
 static float gpu_ms;                           // what the last picture kept the GPU busy
@@ -304,13 +329,14 @@ static bool panel_behind(u32 n) {              // whether the picture after it i
 // The pictures made between go up one refresh each, and the real one right after, so it's late by less than a
 // picture. If it's too late for them they are left out, once: if the next one is late as well, the GPU
 // always ends so near its time, and everything goes up one refresh later from then on.
+static u32 between_shown; uint32_t screen_between(void) { return __atomic_load_n(&between_shown, __ATOMIC_RELAXED); }
 static void made_show(u32 n, const uint8_t *made, u32 makes) {
     static bool was_late; static u32 real, up, out;
     const u32 next = panel_next(); const bool late = next > makes;
     u32 k = late && was_late ? 1 : next; if (panel_behind(n)) k = makes + 1;
     was_late = late;
     out += k > makes ? makes : k - 1;
-    for (; k <= makes; k++, up++) { panel_show(made[k - 1]); panel_settle(); }
+    for (; k <= makes; k++, up++, __atomic_add_fetch(&between_shown, 1, __ATOMIC_RELAXED)) { panel_show(made[k - 1]); panel_settle(); }
     if (++real % 150 == 0) { fprintf(stderr, "panel: %u pictures made between showed, %u left out\n", up, out); up = out = 0; }
 }
 static void *presenter(void *unused) {
@@ -320,10 +346,14 @@ static void *presenter(void *unused) {
         u32 buffer = panel.of[n % TURNS].buffer; double at[LAG_POINTS]; memcpy(at, panel.of[n % TURNS].lag, sizeof at);
         const Turn *t = panel.of[n % TURNS].turn; const bool between = panel.of[n % TURNS].between; const u32 makes = panel.of[n % TURNS].makes; uint8_t made[LONGEST - 1]; memcpy(made, panel.of[n % TURNS].made, sizeof made);
         played_wait(panel.of[n % TURNS].end); CHECK(vkWaitForFences(device, 1, &t->fence, 1, ~0ull));
-        const double end_at = lag_clock(); const float ms = (float)(end_at - (t->at > free_at ? t->at : free_at)); free_at = end_at;
+        const double end_at = lag_clock(); float ms = (float)(end_at - (t->at > free_at ? t->at : free_at)); free_at = end_at;
+#ifdef __ANDROID__
+        ms = clocks_read(t, ms);
+#endif
         __atomic_store(&gpu_ms, &ms, __ATOMIC_RELAXED);
         const bool early = between && turns_used < TURNS;   // with two turns nobody draws to a buffer yet that is still up, and the made ones shouldn't keep the drawing thread
         if (early) presented(n);
+        if (panel.on && panel.of[n % TURNS].bottom >= 0) panel_second_show(panel.of[n % TURNS].bottom);
         if (panel.on) panel_settle();
         if (!early) presented(n);
         const double drawn = lag_clock();
@@ -346,15 +376,34 @@ static void presented_wait(const Turn *t) {
     pthread_mutex_lock(&panel.lock); while (panel.done < t->shown) pthread_cond_wait(&panel.more, &panel.lock); pthread_mutex_unlock(&panel.lock);
 }
 
+static u32 family;
+static void turn_pool(Turn *t) {
+    const VkCommandPoolCreateInfo pc = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family}; CHECK(vkCreateCommandPool(device, &pc, NULL, &t->pool));
+    const VkCommandBufferAllocateInfo a = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = t->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2};
+    VkCommandBuffer two[2]; CHECK(vkAllocateCommandBuffers(device, &a, two)); t->loads = two[0]; t->draws = two[1]; t->made = lag_clock();
+}
+// The driver never gives back what a pool once took, and a course being loaded draws more than any picture of the race.
+// So where memory is short the pools are made anew every second until the race begins.
+static bool pool_old(const Turn *t) {
+    static u32 loads; static double asked = -1e6; const u32 n = __atomic_load_n(&course_loads, __ATOMIC_ACQUIRE); const double now = lag_clock();
+    if (n != loads) { loads = n; asked = now; }
+    return pager_on && now - asked < 45e3 && now - t->made > 1e3;
+}
 static void turn_begin(void) {
     int t = (int)(turn - turns);
     presented_wait(turn);
-    if (turn->sent) { played_wait(turn->end); CHECK(vkWaitForFences(device, 1, &turn->fence, 1, ~0ull)); CHECK(vkResetFences(device, 1, &turn->fence)); CHECK(vkResetCommandPool(device, turn->pool, 0)); turn->sent = false; }
+    if (turn->sent) { played_wait(turn->end); CHECK(vkWaitForFences(device, 1, &turn->fence, 1, ~0ull)); CHECK(vkResetFences(device, 1, &turn->fence)); 
+        if (pool_old(turn)) { vkDestroyCommandPool(device, turn->pool, NULL); turn_pool(turn); } else CHECK(vkResetCommandPool(device, turn->pool, 0));
+        turn->sent = false; }
     VkCommandBufferBeginInfo b = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(turn->loads, &b)); CHECK(vkBeginCommandBuffer(turn->draws, &b));
+#ifdef __ANDROID__
+    if (clock_tick) { (do_CmdResetQueryPool ? do_CmdResetQueryPool : vkCmdResetQueryPool)(turn->draws, clocks, (u32)t * 2, 2); vkCmdWriteTimestamp(turn->draws, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, clocks, (u32)t * 2); }
+#endif
     if (shapes_every) { counts_read(t); vkCmdResetQueryPool(turn->draws, counts[t].pool, 0, COUNTS); }
-    turn->ring = turn->wides = turn->staged = 0; turn->loading = false;
+    turn->ring = turn->wides = turn->staged = turn->fed = 0; turn->loading = false;
     memset(&bound, 0, sizeof bound);
+    if (own_sets[t].used) { CHECK(vkResetDescriptorPool(device, own_sets[t].pool, 0)); own_sets[t].used = false; }
     memset(blocks, 0, sizeof blocks);          // they are in the ring of the turn before
     changed = ALL; blocks_changed[0] = blocks_changed[1] = 0x1ffff;
 }
@@ -417,7 +466,8 @@ static u32 chunk_count = 1;                    // 0 is none
 static u32 chunk_make(int arena, u32 size) {
     u32 n = 1; while (n < chunk_count && chunks[n].buffer) n++;
     if (n == 1024) { fprintf(stderr, "render: out of buffers\n"); exit(1); }
-    chunks[n].buffer = buffer_make(size, arena ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, SEEN, &chunks[n].memory); chunks[n].bound = made_memory; chunks[n].size = size;
+    // The GPU reads a little past the last vertex: with nothing behind it that's a fault.
+    chunks[n].buffer = buffer_make(size + 4096, arena ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, SEEN, &chunks[n].memory); chunks[n].bound = made_memory; chunks[n].size = size;
     if (n == chunk_count) chunk_count++;
     return n;
 }
@@ -463,6 +513,7 @@ static VkFormat format_of(GLenum internal) {
     case GL_R8_SNORM: return VK_FORMAT_R8_SNORM; case GL_RG8_SNORM: return VK_FORMAT_R8G8_SNORM; case GL_RGBA8_SNORM: return VK_FORMAT_R8G8B8A8_SNORM;
     case GL_RGB565: return VK_FORMAT_R5G6B5_UNORM_PACK16; case GL_RGB5_A1: return VK_FORMAT_R5G5B5A1_UNORM_PACK16; case GL_RGBA4: return VK_FORMAT_R4G4B4A4_UNORM_PACK16;
     case GL_R16F: return VK_FORMAT_R16_SFLOAT; case GL_RG16F: return VK_FORMAT_R16G16_SFLOAT; case GL_RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case 0x822C: return VK_FORMAT_R16G16_UNORM;
     case GL_R32F: return VK_FORMAT_R32_SFLOAT; case GL_RG32F: return VK_FORMAT_R32G32_SFLOAT; case GL_RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
     case GL_RGBA32UI: return VK_FORMAT_R32G32B32A32_UINT; case GL_R11F_G11F_B10F: return VK_FORMAT_B10G11R11_UFLOAT_PACK32; case GL_RGB10_A2: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     case GL_DEPTH_COMPONENT16: return VK_FORMAT_D16_UNORM; case GL_DEPTH24_STENCIL8: return depth_stencil; case GL_DEPTH32F_STENCIL8: return VK_FORMAT_D32_SFLOAT_S8_UINT; case GL_DEPTH_COMPONENT32F: return VK_FORMAT_D32_SFLOAT;
@@ -499,7 +550,7 @@ static void image_create(Image *i, u32 levels) {
     else if (i->drawn || i->missing) vkCmdClearColorImage(turn->loads, n->image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &all);
 }
 static void image_upload(Image *i, u32 level, u32 z, u32 width, u32 height, u32 bytes, const u8 *p) {
-    const u32 tall = format_blocks(i->s.format) && !decoded(&i->s) ? 4 : 1, rows = (height + tall - 1) / tall, row = bytes / rows;
+    const u32 tall = format_blocks(i->s.format) && !unpacked(i) ? 4 : 1, rows = (height + tall - 1) / tall, row = bytes / rows;
     const bool volume = i->target == GL_TEXTURE_3D;
     for (u32 done = 0, n; done < rows; done += n) {   // big ones in strips
         n = STAGING / 2 / row; if (n > rows - done) n = rows - done;
@@ -674,11 +725,15 @@ static void pack_open(void) {
     pack = malloc(size);
     if (pack && read(pack_file, pack, size) == (ssize_t)size) { pack_count = head[1]; can_wait = pack_count > 0; }
 }
-static u32 *packed(uint64_t h, u32 *size) {          // the caller frees it
+static u32 pack_find(uint64_t h) {                   // pack_count: it isn't there
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, pack_open);
     u32 a = 0, b = pack_count;
     while (a < b) { u32 i = (a + b) / 2; if (pack[i].hash < h) a = i + 1; else b = i; }
-    if (a == pack_count || pack[a].hash != h) return NULL;
+    return a < pack_count && pack[a].hash == h ? a : pack_count;
+}
+static u32 *packed(uint64_t h, u32 *size) {          // the caller frees it
+    const u32 a = pack_find(h);
+    if (a == pack_count) return NULL;
     u32 *code = malloc(pack[a].size); *size = pack[a].size;
     if (code && pread(pack_file, code, *size, pack[a].at) != (ssize_t)*size) { free(code); code = NULL; }
     return code;
@@ -759,7 +814,7 @@ static VkDescriptorSet set_make(VkDescriptorSetLayout layout, VkDescriptorPool *
     }
 }
 enum { OUR_BLOCK = 48 };
-static u32 push_most;                          // vec4s, from the device
+static u32 push_most, dynamic_most;            // vec4s and blocks of uniforms, from the device
 // A module from the pushed text if it is used and has SPIR-V, otherwise from the
 // text as it was. The PC also makes SPIR-V for what its own driver can't push.
 static VkShaderModule push_module(const char *text, const char *as_pushed, bool pixel, bool try, bool use, u8 *count) {
@@ -803,6 +858,11 @@ static void program_many(Program *p, const char *vertex) {   // vertex: the text
     if (!l->vpush_n) l->ringed[0] = ~0u;
     if (l->modules[0] && link_layout(p, l)) p->name.many = l; else free(l);
 }
+// Where memory is short a shader's SPIR-V, 46 KB of it, doesn't stay for further pipelines: pipeline_get reads it again.
+static void module_drop(Linked *l, int k) {
+    if ((k ? l->push_n : l->vpush_n) != l->form_n[k] || pack_find(l->form[k]) == pack_count) return;   // it's another form's, or not from the pack
+    vkDestroyShaderModule(device, l->modules[k], NULL); l->modules[k] = VK_NULL_HANDLE;
+}
 static bool program_link(Program *p) {
     Linked *l = &p->name;
     l->serial = ++serials;
@@ -811,12 +871,14 @@ static bool program_link(Program *p) {
     const bool good = (made || (!link_waits && modules_make(l, p, p->vertex.text, p->pixel.text, false))) && link_layout(p, l);
     if (good && join_draws) program_many(p, made ? few[0] : p->vertex.text);
     free(few[0]); free(few[1]);
+    if (good && pager_on) { module_drop(l, 0); module_drop(l, 1); if (l->many) { module_drop(l->many, 0); l->many->modules[1] = l->modules[1]; } }
     return good;
 }
 // uniforms: a bit for each block, 0 ours, then 17 of the vertex shader and 17 of the pixel shader. textures: the pixel shader's in the low half.
 static VkPipelineLayout layout_make(uint64_t uniforms, u32 textures, u32 vpush_n, u32 push_n, VkDescriptorSetLayout *sets) {
     VkDescriptorSetLayoutBinding b[2][35]; u32 n[2] = {0, 0};
-    for (u32 i = 0; i < 35; i++) if (uniforms >> i & 1) b[0][n[0]++] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, !i ? VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT : i > 17 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT, NULL};
+    const VkDescriptorType kind = (u32)__builtin_popcountll(uniforms) > dynamic_most ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    for (u32 i = 0; i < 35; i++) if (uniforms >> i & 1) b[0][n[0]++] = (VkDescriptorSetLayoutBinding){i, kind, 1, !i ? VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT : i > 17 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT, NULL};
     for (u32 i = 0; i < 32; i++) if (textures >> i & 1) b[1][n[1]++] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, i < 16 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT, NULL};
     for (int i = 0; i < 2; i++) {
         const VkDescriptorSetLayoutCreateInfo c = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n[i], .pBindings = b[i]};
@@ -829,6 +891,22 @@ static VkPipelineLayout layout_make(uint64_t uniforms, u32 textures, u32 vpush_n
     VkPipelineLayout layout; CHECK(vkCreatePipelineLayout(device, &c, NULL, &layout));
     return layout;
 }
+static VkDescriptorBufferInfo block_info(const Program *p, const Linked *l, u32 i, u32 at) {
+    return (VkDescriptorBufferInfo){ring.buffer, at, !i ? OUR_BLOCK : i == l->own ? 48 * MANY : (u32)block_bytes(i > 17 ? &p->pixel : &p->vertex, (int)(i - 1) % 17)};
+}
+// More blocks than the driver moves with a set (phones, 39 of 6290 pipelines): then each draw gets a set of its own, from its turn's pool.
+static VkDescriptorSet own_set(const Program *p, const Linked *l, const u32 *at) {
+    const u32 t = (u32)(turn - turns); VkDescriptorSet to; VkDescriptorBufferInfo info[16]; VkWriteDescriptorSet write[16];
+    if (!own_sets[t].pool) {
+        const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 * 10}; const VkDescriptorPoolCreateInfo c = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096, .poolSizeCount = 1, .pPoolSizes = &size};
+        CHECK(vkCreateDescriptorPool(device, &c, NULL, &own_sets[t].pool));
+    }
+    const VkDescriptorSetAllocateInfo a = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = own_sets[t].pool, .descriptorSetCount = 1, .pSetLayouts = &l->sets[0]};
+    CHECK(vkAllocateDescriptorSets(device, &a, &to)); own_sets[t].used = true;
+    for (u32 i = 0; i < l->n; i++) { info[i] = block_info(p, l, l->binding[i], at[i]); write[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = to, .dstBinding = l->binding[i], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &info[i]}; }
+    vkUpdateDescriptorSets(device, l->n, write, 0, NULL);
+    return to;
+}
 static u32 textures_of(const Program *p) { return (p->pixel.textures & 0xffff) | p->vertex.textures << 16; }
 static bool link_layout(const Program *p, Linked *l) {
     VkDescriptorBufferInfo info[35]; VkWriteDescriptorSet write[35]; uint64_t uniforms = 0;
@@ -838,10 +916,11 @@ static bool link_layout(const Program *p, Linked *l) {
         u32 n = l->n++;
         l->binding[n] = (u8)i;
         uniforms |= 1ull << i;
-        info[n] = (VkDescriptorBufferInfo){ring.buffer, 0, !i ? OUR_BLOCK : (u32)i == l->own ? 48 * MANY : block_bytes(s, at)};
+        info[n] = block_info(p, l, (u32)i, 0);
     }
     if (l->n > 16) { fprintf(stderr, "render: a program with %u uniform blocks\n", l->n); return false; }
     l->layout = layout_make(uniforms, textures_of(p), l->vpush_n, l->push_n, l->sets);
+    if (l->n > dynamic_most) return true;
     VkDescriptorPool from; l->uniforms = set_make(l->sets[0], &from);
     for (u32 i = 0; i < l->n; i++) write[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = l->uniforms, .dstBinding = l->binding[i], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &info[i]};
     vkUpdateDescriptorSets(device, l->n, write, 0, NULL);
@@ -852,13 +931,13 @@ static bool link_layout(const Program *p, Linked *l) {
 
 typedef struct Sampler { struct Sampler *next; u32 a, b, kind, serial; VkSampler sampler; } Sampler;
 static Sampler *sampler_table[256];
-static const Sampler *sampler_get(const u32 *w, bool compare, bool mips, bool filter) {
-    u32 a = be(w), b = be(w + 1), kind = (u32)compare << 1 | mips | (u32)filter << 2;
+static const Sampler *sampler_get(const u32 *w, bool compare, bool mips, bool filter, bool averaged) {
+    u32 a = be(w), b = be(w + 1), kind = (u32)compare << 1 | mips | (u32)filter << 2 | (u32)averaged << 3;
     Sampler **head = &sampler_table[(a * 0x9e3779b1u ^ b * 31 ^ kind) >> 24], *s;
     for (s = *head; s; s = s->next) if (s->a == a && s->b == b && s->kind == kind) return s;
     static const VkSamplerAddressMode wrap[] = {VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER};
-    u32 mip = !mips ? 0 : filter ? part(a, 17, 2) : part(a, 17, 2) ? 1 : 0, border = part(a, 22, 2);
+    u32 mip = !mips ? 0 : averaged ? 2 : filter ? part(a, 17, 2) : part(a, 17, 2) ? 1 : 0, border = part(a, 22, 2);
     VkSamplerCreateInfo c = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = filter && part(a, 9, 3) & 1, .minFilter = filter && part(a, 12, 3) & 1, .mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
         .addressModeU = wrap[part(a, 0, 3)], .addressModeV = wrap[part(a, 3, 3)], .addressModeW = wrap[part(a, 6, 3)], .compareEnable = compare, .compareOp = (VkCompareOp)part(a, 26, 3),
         .minLod = mip ? (float)part(b, 0, 10) / 64 : 0, .maxLod = mip ? (float)part(b, 10, 10) / 64 : 0.25f,   // a quarter: only the top level, but with the filter for far away
@@ -872,6 +951,21 @@ static const Sampler *sampler_get(const u32 *w, bool compare, bool mips, bool fi
     s = malloc(sizeof *s); *s = (Sampler){*head, a, b, kind, ++serials, VK_NULL_HANDLE}; *head = s;
     CHECK(vkCreateSampler(device, &c, NULL, &s->sampler));
     return s;
+}
+
+// The menus' backgrounds are patterns that repeat, with one level and thin lines or dots: drawn at half their size they miss
+// every other texel, and twinkle as they move. They get the smaller levels, averaged; larger than life nothing changes.
+// Text and icons don't repeat, and the 3D scene has a depth test. The specks are one pattern over itself, seen where both
+// have a dot (the smaller of the two): of averages that would be the average, ten times too much, so theirs are squared.
+static u8 averages(const Program *p, const Image *i, u32 unit, const u32 *sampler) {
+    const u32 f = i->s.format;
+    if (S.depth_control & 2 || i->drawn || i->target != GL_TEXTURE_2D || i->s.mips > 1 || i->s.width < 64 || i->s.height < 64 || i->missing || is_depth(&i->s) || (f != 1 && f != 7 && f != 0x1a && f != 0x34 && f != 0x35)) return 0;
+    for (u32 left = p->pixel.textures & ~(1u << unit); left; left &= left - 1) { const int k = __builtin_ctz(left); if (S.has_texture[1][k] && !memcmp(S.textures[1][k].w, S.textures[1][unit].w, TEXTURE * 4)) return 2; }
+    return !(be(sampler) & 63);
+}
+static void image_average(Image *i, u8 how) {
+    image_destroy(i); i->averaged = how; if (i->s.format > 0x33) i->internal = i->s.format == 0x34 ? GL_R8 : GL_RG8;
+    image_create(i, bits_of(i->width > i->height ? i->width : i->height)); image_load(i); epoch++;
 }
 
 static Set sets[4096];                          // the first of each list; free while it has no set
@@ -894,22 +988,29 @@ static VkDescriptorSet textures_get(const Program *p) {
             u32 sel = 0x04040405, first = 0, levels = 1, layer = 0; bool flat = false;   // as OpenGL: 0, 0, 0, 1
             if (S.has_texture[stage][i] && t.image && t.width) {
                 image = texture_get(&t);
+                const u8 how = stage ? averages(p, image, (u32)i, S.samplers[1][s->sampler[i] & 15]) : 0; if (how > image->averaged) image_average(image, how);
                 if (image->drawn) clear_now(image);      // only those have any
-                if (shot.on && image == shot.of) image = &shot.i;
+                if (shot.on && !shot.direct && image == shot.of) image = &shot.i;
                 sel = be(w + 33); first = be(w + 29); levels = at_least(be(w + 30), 1);
                 flat = target_of(&t) == GL_TEXTURE_2D && image->target != GL_TEXTURE_3D;   // also one side of a cube
                 if (flat && image->target != GL_TEXTURE_2D) { layer = be(w + 31); if (layer >= image->layers) layer = 0; }
             }
-            const u32 has = levels_of(&image->s) - image->drop, side = bits_of(image->width > image->height ? image->width : image->height), most = has < side ? has : side;
+            const u32 own = levels_of(&image->s) - image->drop, side = bits_of(image->width > image->height ? image->width : image->height), most = image->averaged || own > side ? side : own;
+            if (image->averaged) levels = most;
             first = first > image->drop ? first - image->drop : 0;
             if (first >= most) first = most - 1;
             bool mips = levels > 1;
             if (levels > most - first) levels = most - first;
             VkImageViewType type = flat ? VK_IMAGE_VIEW_TYPE_2D : image->target == GL_TEXTURE_3D ? VK_IMAGE_VIEW_TYPE_3D : image->target == GL_TEXTURE_CUBE_MAP ? VK_IMAGE_VIEW_TYPE_CUBE : image->target == GL_TEXTURE_2D_ARRAY ? (cube_arrays && t.dim == 3 && image->layers >= 6 && image->width == image->height ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
             const View *v = view_get(&image->name, type, first, levels, layer, type == VK_IMAGE_VIEW_TYPE_CUBE ? 6 : type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? image->layers / 6 * 6 : type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? image->layers : 1, sel & 0x07070707, image->name.aspect & ~(VkImageAspectFlags)VK_IMAGE_ASPECT_STENCIL_BIT);
-            const Sampler *q = sampler_get(S.samplers[stage][s->sampler[i] & 15], compare, mips, is_depth(&image->s) ? compare : true);
+            const Sampler *q = sampler_get(S.samplers[stage][s->sampler[i] & 15], compare, mips, is_depth(&image->s) ? compare : true, image->averaged != 0);
+            static int note = -1; if (note < 0) note = getenv("TEXLOG") != NULL;   // TEST
+            if (note && image->drawn && pictures > 3000) { static struct { u64_t key; u32 unit, image; } seen[4096]; static u32 many; u32 k = 0; while (k < many && !(seen[k].key == p->key && seen[k].unit == (u32)(stage * 16 + i) && seen[k].image == image->s.image)) k++;
+                if (k == many && many < 4096) { seen[many].key = p->key; seen[many].unit = (u32)(stage * 16 + i); seen[many++].image = image->s.image; const u32 a = be(S.samplers[stage][s->sampler[i] & 15]);
+                    fprintf(stderr, "TEX %016llx stage %d unit %d: %08x format %x depth %d %ux%u x%u levels %u filter %u compare %d -> %ux%u writes %x format %x\n", (unsigned long long)p->key, stage, i, image->s.image, image->s.format, is_depth(&image->s), image->width, image->height, image->layers, levels, part(a, 9, 3), compare, view.width, view.height, view.writes, view.t[0].image ? view.t[0].image->s.format : 0); } }
             int unit = stage ? i : 16 + i;
-            if (at[unit].view != v || at[unit].sampler != q) { at[unit].view = v; at[unit].sampler = q; at[unit].ids[0] = v->serial; at[unit].ids[1] = q->serial; same = false; count.binds++; }
+            // By its number: the address of a freed view goes to a new one.
+            if (at[unit].ids[0] != v->serial || at[unit].sampler != q) { at[unit].view = v; at[unit].sampler = q; at[unit].ids[0] = v->serial; at[unit].ids[1] = q->serial; same = false; count.binds++; }
             if (!stage) vertex_image[i] = image;
             looked[stage][i] = epoch; sampler_of[stage][i] = s->sampler[i];
             compares[stage] = (compares[stage] & ~(1u << i)) | (u32)compare << i;
@@ -984,6 +1085,26 @@ typedef struct {
     u8 form_n[2], output_to, many, targets, stencil, zero[2];
 } Recipe;
 _Static_assert(sizeof(Recipe) == 768, "tools/pack.py goes by this");
+static bool clamps;
+// PIPELINES=<file>: what the driver made of the shaders is kept there for the next start, where the driver itself keeps
+// little or nothing (Android). It is written when the menu opens, with the game stopped.
+static u32 pipelines_new;
+static void pipelines_start(void) {
+    VkPipelineCacheCreateInfo c = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}; struct stat s; void *d = NULL;
+    FILE *f = getenv("PIPELINES") ? fopen(getenv("PIPELINES"), "rb") : NULL;
+    if (f && !fstat(fileno(f), &s) && (d = malloc((size_t)s.st_size + 1)) && fread(d, 1, (size_t)s.st_size, f) == (size_t)s.st_size) { c.initialDataSize = (size_t)s.st_size; c.pInitialData = d; }   // another driver's is ignored by it
+    if (vkCreatePipelineCache(device, &c, NULL, &pipeline_cache)) { c.initialDataSize = 0; CHECK(vkCreatePipelineCache(device, &c, NULL, &pipeline_cache)); }
+    if (f) fclose(f);
+    free(d);
+}
+static void pipelines_keep(void) {
+    const char *path = getenv("PIPELINES"); char part[600]; size_t n = 0; void *d;
+    if (!path || !pipelines_new || vkGetPipelineCacheData(device, pipeline_cache, &n, NULL) || !(d = malloc(n + 1))) return;
+    snprintf(part, sizeof part, "%s.new", path);
+    FILE *f = vkGetPipelineCacheData(device, pipeline_cache, &n, d) ? NULL : fopen(part, "wb"); const bool good = f && fwrite(d, 1, n, f) == n;
+    if (f && !fclose(f) && good && !rename(part, path)) { fprintf(stderr, "render: %u new pipelines kept, %zu KB in all\n", pipelines_new, n >> 10); pipelines_new = 0; }
+    free(d);
+}
 static VkPipeline pipeline_make(const Recipe *r, const VkShaderModule *modules, VkPipelineLayout layout, VkPipelineCache cache) {
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = modules[0], .pName = "main"},
                                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = modules[1], .pName = "main"}};
@@ -996,6 +1117,8 @@ static VkPipeline pipeline_make(const Recipe *r, const VkShaderModule *modules, 
     VkPipelineViewportStateCreateInfo viewport = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
     // The shaders turn y around, and with it which side is the front.
     VkPipelineRasterizationStateCreateInfo raster = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .cullMode = r->polygon & 3, .frontFace = r->polygon >> 2 & 1 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE, .depthBiasEnable = r->polygon >> 3, .lineWidth = 1};
+    // Shadows: the game turns clipping off for them, and what is nearer to the light than its view still casts one.
+    raster.depthClampEnable = clamps && !r->masks && !r->targets && r->depth & 4;
     VkPipelineMultisampleStateCreateInfo samples = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
     u32 d = r->depth;
     VkPipelineDepthStencilStateCreateInfo depth = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = d >> 1 & 1, .depthWriteEnable = d >> 2 & 1, .depthCompareOp = (VkCompareOp)part(d, 4, 3), .stencilTestEnable = d & 1};
@@ -1057,7 +1180,15 @@ static VkPipeline pipeline_get(const Combination *k, const Linked *p, const Inpu
     }
     static int to = -2; if (to == -2) { const char *f = getenv("RECIPES"); to = f ? open(f, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1; }
     if (to >= 0 && write(to, &r, sizeof r) != sizeof r) perror("RECIPES");
-    return q->pipeline = pipeline_make(&r, p->modules, p->layout, pipeline_cache);
+    pipelines_new++;
+    VkShaderModule modules[2];
+    for (int i = 0; i < 2; i++) if (!(modules[i] = p->modules[i])) {
+        u32 size, *code = packed(r.form[i], &size); if (!code) { fprintf(stderr, "render: spirv.pack can't be read\n"); exit(1); }
+        modules[i] = module_of(code, size, i ? r.output_to : 0); free(code);
+    }
+    q->pipeline = pipeline_make(&r, modules, p->layout, pipeline_cache);
+    for (int i = 0; i < 2; i++) if (!p->modules[i]) vkDestroyShaderModule(device, modules[i], NULL);
+    return q->pipeline;
 }
 
 // --- drawing ---
@@ -1340,7 +1471,7 @@ static void joined_draw(void) {
     static const Packed ours; bound.packed = &ours;                         // the next draw binds its own
     const VkBuffer indices_ = chunks[j->indices.buffer].buffer;
     if (indices_ != bound.indices || bound.type != VK_INDEX_TYPE_UINT16) vkCmdBindIndexBuffer(c, bound.indices = indices_, 0, bound.type = VK_INDEX_TYPE_UINT16);
-    timing.draws++; shaded += j->n; triangles += j->out / 3;
+    timing.draws++; shaded += j->n; turn->fed += j->n; fed_all += j->n; triangles += j->out / 3;
     if (set_index_range) set_index_range(c, 0, j->n - 1);
     vkCmdDrawIndexed(c, j->out, 1, j->indices.offset >> 1, 0, 0); join_count.issued++;
 }
@@ -1348,11 +1479,11 @@ static void joined_draw(void) {
 static void draw_now(const Combination *k, const Indices *i, u32 mode, u32 base, u32 instances) {
     const Program *p = k->program;
     joined_draw();
-    if (turn->ring + (1 << 20) > RING - WIDES * WIDE) flush();
+    if (turn->ring + (1 << 20) > RING - WIDES * WIDE || (pager_on && turn->fed > fed_most)) flush();
     VkDescriptorSet textures = textures_get(p);       // may end the pass, or the turn
     const bool waits = vertices_wait(p); if (waits) pass_end();
-    const bool writes = (S.depth_control & 6) == 6 || S.depth_control & 1;
-    if (pass.active && pass.looks && writes) pass_end();
+    const bool writes = depth_written();
+    if (pass.active && (pass.looks ? writes : shot.on && shot.direct && reads(p, shot.of))) pass_end();
     if (!pass.active) {
         first.looks = !writes;
         first.over = mode == 4 && i->n == 3 && !(S.depth_control & 3) && !(S.color_control >> 8 & 255) && !p->pixel.discards && !(S.alpha_control & 8) && instances == 1
@@ -1391,8 +1522,11 @@ static void draw_now(const Combination *k, const Indices *i, u32 mode, u32 base,
     }
     if (changed & DEPTH) {
         u32 b = S.depth_control >> 7 & 1 ? S.stencil[1] : S.stencil[0], a = S.stencil[0];
-        if (a == b) { vkCmdSetStencilReference(c, 3, part(a, 0, 8)); vkCmdSetStencilCompareMask(c, 3, part(a, 8, 8)); vkCmdSetStencilWriteMask(c, 3, part(a, 16, 8)); }
+        // The depth test changes 100 to 180 times a picture, these values hardly ever.
+        if (bound.stenciled && a == bound.stencil[0] && b == bound.stencil[1]) {}
+        else if (a == b) { vkCmdSetStencilReference(c, 3, part(a, 0, 8)); vkCmdSetStencilCompareMask(c, 3, part(a, 8, 8)); vkCmdSetStencilWriteMask(c, 3, part(a, 16, 8)); }
         else for (u32 f = 1; f < 3; f++) { u32 s = f == 1 ? a : b; vkCmdSetStencilReference(c, f, part(s, 0, 8)); vkCmdSetStencilCompareMask(c, f, part(s, 8, 8)); vkCmdSetStencilWriteMask(c, f, part(s, 16, 8)); }
+        bound.stenciled = true; bound.stencil[0] = a; bound.stencil[1] = b;
     }
     if (changed & POLYGON) vkCmdSetDepthBias(c, S.offset[1], 0, S.offset[0] / 16);
     if (changed & BLEND) vkCmdSetBlendConstants(c, S.blend_color);
@@ -1423,9 +1557,9 @@ static void draw_now(const Combination *k, const Indices *i, u32 mode, u32 base,
     if (own) { pending.own = ring_open(48 * MANY, &offsets[own]); pending.own_ring = turn->ring; own_copy(0, own - 1); moved = true; }
     if (moved || textures != bound.textures) {
         u32 at[16]; for (u32 n = 0; n < l->n; n++) at[n] = offsets[l->binding[n]];
-        const VkDescriptorSet both[] = {l->uniforms, textures};
-        bool only = !moved;
-        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, l->layout, only, other || textures != bound.textures ? 2 - only : 1, both + only, only ? 0 : l->n, at);
+        const bool dynamic = l->n <= dynamic_most, only = !moved;
+        const VkDescriptorSet both[] = {dynamic || only ? l->uniforms : own_set(p, l, at), textures};
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, l->layout, only, other || textures != bound.textures ? 2 - only : 1, both + only, only || !dynamic ? 0 : l->n, at);
         bound.textures = textures;
     }
     for (int stage = 0; stage < 2; stage++) {
@@ -1490,7 +1624,7 @@ static void mesh_draw(const Combination *k, const Inputs *in, const Buffer *attr
     if (indices != bound.indices || (VkIndexType)wide != bound.type) vkCmdBindIndexBuffer(c, bound.indices = indices, 0, bound.type = wide ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     u32 low = packed ? 0 : i->low, high = packed ? packed->n - 1 : i->high;
     timing.draws++; timing.key = p->key;
-    shaded += (u64_t)(high - low + 1) * instances; triangles += (u64_t)(i->out / 3) * instances;
+    shaded += (u64_t)(high - low + 1) * instances; turn->fed += (high - low + 1) * instances; fed_all += (u64_t)(high - low + 1) * instances; triangles += (u64_t)(i->out / 3) * instances;
     if (set_index_range) set_index_range(c, low, high);
     if (packed) base = 0;
     int t = (int)(turn - turns); u32 q = counts[t].n;
@@ -1742,8 +1876,19 @@ static VkImage panel_image(int fd, uint64_t size, u32 types, bool plain) {   // 
     made_memory = memory;
     return i;
 }
-// The screen's buffers as Vulkan's.
+#ifdef __ANDROID__
+#include "panel_android.h"
+#endif
+// The screen's buffers as Vulkan's. Without a dma-buf they are our own memory, which panel_show copies.
 static void panel_buffer(int i, bool plain) {
+#ifdef __ANDROID__
+    u8 *none; (void)plain; hardware_open(i); panel.buffers[i] = buffer_make(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, SEEN, &none); panel.memory[i][1] = made_memory; return;   // the buffer only says that it's made
+#endif
+    if (panel.p.fd[i] < 0) {
+        if (!panel.p.turn && !getenv("PANEL_COPIES") && (panel.direct[i] = panel_image(-1, 0, ~0u, plain))) { panel.p.at[i] = panel_made; panel.memory[i][1] = made_memory; }
+        else { panel.buffers[i] = buffer_make(panel.p.pitch * panel.p.height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, SEEN, &panel.p.at[i]); panel.memory[i][0] = made_memory; }
+        return;
+    }
     const VkExternalMemoryBufferCreateInfo e = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     const VkBufferCreateInfo c = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &e, .size = (u64_t)panel.p.pitch * panel.p.height, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateBuffer(device, &c, NULL, &panel.buffers[i]));
@@ -1757,11 +1902,15 @@ static void panel_buffer(int i, bool plain) {
     panel.memory[i][1] = panel.direct[i] ? made_memory : VK_NULL_HANDLE;
 }
 static bool panel_start(PFN_vkGetMemoryFdPropertiesKHR fds) {
-    if (!(panel.fds = fds) || !panel_open(&panel.p)) return false;
+    panel.fds = fds;
+#ifndef __ANDROID__
+    if (!fds) return false;
+#endif
+    if (!panel_open(&panel.p)) return false;
     return panel.on = true;
 }
 // Draws one triangle over an area with f; at and by say where in the picture, t, its top left is, a step right and a step down.
-static VkPipeline flat_make(VkPipelineLayout layout, VkShaderModule f, VkFormat format) {
+static VkPipeline flat_make(VkPipelineLayout layout, VkShaderModule f, VkFormat format, bool over) {   // over: what is there, by alpha
     static VkShaderModule v;
     if (!v) v = module_make(flat_vertex, false, false);
     if (!v || !f) return VK_NULL_HANDLE;
@@ -1771,7 +1920,7 @@ static VkPipeline flat_make(VkPipelineLayout layout, VkShaderModule f, VkFormat 
     const VkPipelineViewportStateCreateInfo viewport = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
     const VkPipelineRasterizationStateCreateInfo raster = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1};
     const VkPipelineMultisampleStateCreateInfo samples = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-    const VkPipelineColorBlendAttachmentState all = {.colorWriteMask = 15}; const VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &all};
+    const VkPipelineColorBlendAttachmentState all = {.blendEnable = over, .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .colorWriteMask = 15}; const VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &all};
     const VkDynamicState moving[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; const VkPipelineDynamicStateCreateInfo dynamic = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = moving};
     const VkPipelineRenderingCreateInfo into = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &format};
     const VkGraphicsPipelineCreateInfo c = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &into, .stageCount = 2, .pStages = stages, .pVertexInputState = &vertex, .pInputAssemblyState = &assembly, .pViewportState = &viewport, .pRasterizationState = &raster,
@@ -1799,7 +1948,7 @@ static struct {
     bool open[PANEL_ALL]; u32 used[PANEL_ALL];     // buffers for them; used: the picture they were made with
 } between;
 // The picture in the middle of the screen, as wide as fits, black around it.
-static struct { const u32 *pixels; u32 width, height; bool fresh; Image image; } fps;
+static struct { const u32 *pixels; u32 width, height; bool fresh; Image image; } in_corner[2];   // the bottom right and left
 static Image menu;
 static Image *own_picture(Image *i, const u32 *pixels, u32 width, u32 height) {
     const GLenum format = tv_srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
@@ -1819,61 +1968,81 @@ static void panel_part(const Image *from, VkImage to, u32 x, u32 y, u32 w, u32 h
 // Drawn straight into the screen's memory. Copies are compute jobs to PanVK: they wait for all pixels, and the next
 // picture's vertices for them, which cost 1.4 ms a picture and 7 ms of lag. A blit is a draw there, so waiting as for one is enough.
 static void between_blend(VkImageView to, u32 x, u32 y, u32 wide, u32 tall, float along);
-static VkImageView panel_views[PANEL_ALL];     // of the made ones, to draw to
+static VkImageView panel_views[PANEL_ALL], corner_views[PANEL_ALL];   // of the made ones, to draw to; and of any with something in a corner
 static u32 panel_unused = ~0u, panel_bars;     // buffers never drawn to or with something in their bars, a bit each; and the same for copies
-static void panel_draw(u32 buffer, float along) {   // along: 0, or how far from the last picture to this one
+static void panel_black(u32 buffer) {          // the first time
     const VkImage to = panel.direct[buffer];
-    const u32 w = panel.p.width, h = panel.p.height, high = w * screen->height / screen->width, tall = high < h ? high : h, wide = high < h ? w : h * screen->width / screen->height, x = (w - wide) / 2, y = (h - tall) / 2;
-    static u32 was_wide, was_tall;
-    if (was_wide != wide || was_tall != tall) { was_wide = wide; was_tall = tall; panel_unused = ~0u; }
-    clear_now(screen); pass_end(); settle(false);
     if (panel_unused >> buffer & 1) {
         panel_unused &= ~(1u << buffer);
         const VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = to, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         vkCmdPipelineBarrier(turn->draws, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         const VkClearColorValue black = {{0, 0, 0, 1}}; vkCmdClearColorImage(turn->draws, to, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &b.subresourceRange); copied(); settle(true);
     }
+}
+static bool corners_any(void);
+static void corners_lay(VkImageView onto, VkFormat format, VkExtent2D whole, u32 x, u32 y, u32 wide, u32 tall);
+static void panel_draw(u32 buffer, float along) {   // along: 0, or how far from the last picture to this one
+    const VkImage to = panel.direct[buffer];
+    const u32 w = panel.p.width, h = panel.p.height, high = w * screen->height / screen->width, tall = high < h ? high : h, wide = high < h ? w : h * screen->width / screen->height, x = (w - wide) / 2, y = (h - tall) / 2;
+    static u32 was_wide, was_tall;
+    if (was_wide != wide || was_tall != tall) { was_wide = wide; was_tall = tall; panel_unused = ~0u; }
+    clear_now(screen); pass_end(); settle(false);
+    panel_black(buffer);
     if (along > 0) between_blend(panel_views[buffer], x, y, wide, tall, along); else panel_part(screen, to, x, y, wide, tall);
-    if (fps.pixels && screen != &menu && fps.width < wide && fps.height < tall) {
-        if (fps.fresh) { own_picture(&fps.image, fps.pixels, fps.width, fps.height); fps.fresh = false; settle(true); }
-        settle(false); panel_part(&fps.image, to, x + wide - fps.width, y, fps.width, fps.height);
+    if (corners_any()) {
+        if (!corner_views[buffer]) { const VkImageViewCreateInfo c = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = to, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = panel_format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}; CHECK(vkCreateImageView(device, &c, NULL, &corner_views[buffer])); }
+        corners_lay(corner_views[buffer], panel_format, (VkExtent2D){w, h}, x, y, wide, tall);
     }
     barrier(turn->draws, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
 }
 // For a panel mounted on its side or upside down: a blit can't turn a picture, so it is drawn into the one that is
-// copied over. x, y, w and h: where, as the player sees it, on a picture of wide by tall.
-static void panel_turned(const Image *from, u32 x, u32 y, u32 w, u32 h, u32 wide, u32 tall) {
-    static VkDescriptorSetLayout set; static VkPipelineLayout layout; static VkPipeline pipeline; static VkSampler sampler; static VkBuffer corners;
-    static VkDescriptorSet of[TURNS][2]; static VkFormat made; static bool bad;
-    const u32 slot = from != screen; const VkFormat format = panel.image.name.format;
+// copied over. And for the corners (slot 1 and 2) on any. x, y, w and h: where, as the player sees it, on a picture of wide by tall.
+static void panel_lay(const Image *from, u32 slot, VkImageView onto, VkFormat format, VkExtent2D whole, u32 x, u32 y, u32 w, u32 h, u32 wide, u32 tall) {
+    static VkDescriptorSetLayout set; static VkPipelineLayout layout; static VkPipeline pipelines[2]; static VkSampler samplers[2]; static VkBuffer corners;
+    static VkDescriptorSet of[TURNS][3]; static VkFormat made[2]; static bool bad; const bool over = slot;
     if (bad) return;
     if (!set) {
         const VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         const VkDescriptorSetLayoutCreateInfo sc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b}; CHECK(vkCreateDescriptorSetLayout(device, &sc, NULL, &set));
         const VkPushConstantRange range = {VK_SHADER_STAGE_VERTEX_BIT, 0, 32};
         const VkPipelineLayoutCreateInfo lc = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set, .pushConstantRangeCount = 1, .pPushConstantRanges = &range}; CHECK(vkCreatePipelineLayout(device, &lc, NULL, &layout));
-        const VkSamplerCreateInfo c = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE}; CHECK(vkCreateSampler(device, &c, NULL, &sampler));
-        VkDescriptorPool pool; for (int i = 0; i < TURNS; i++) for (int k = 0; k < 2; k++) of[i][k] = set_make(set, &pool);
+        for (int i = 0; i < 2; i++) { const VkFilter how = i ? VK_FILTER_LINEAR : VK_FILTER_NEAREST; const VkSamplerCreateInfo c = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .magFilter = how, .minFilter = how}; CHECK(vkCreateSampler(device, &c, NULL, &samplers[i])); }
+        VkDescriptorPool pool; for (int i = 0; i < TURNS; i++) for (int k = 0; k < 3; k++) of[i][k] = set_make(set, &pool);
         u8 *at; corners = buffer_make(8, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, SEEN, &at); memcpy(at, (uint16_t[]){0, 1, 2}, 6);
     }
-    if (made != format) {                      // the first picture may come before the game says which kind the screen's is
+    if (made[over] != format) {                      // the first picture may come before the game says which kind the screen's is
         static VkShaderModule f; if (!f) f = module_make(flat_as_is, true, false);
-        if (!(pipeline = flat_make(layout, f, format))) { bad = true; fprintf(stderr, "panel: the picture can't be turned without glslangValidator\n"); return; }
-        made = format;
+        if (!(pipelines[over] = flat_make(layout, f, format, over))) { bad = true; fprintf(stderr, "panel: the picture can't be turned without glslangValidator\n"); return; }
+        made[over] = format;
     }
     const VkDescriptorSet mine = of[turn - turns][slot];   // the GPU is done with this turn's
-    const VkDescriptorImageInfo info = {sampler, view_get(&((Image *)from)->name, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, AS_IS, VK_IMAGE_ASPECT_COLOR_BIT)->view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo info = {samplers[over], view_get(&((Image *)from)->name, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, AS_IS, VK_IMAGE_ASPECT_COLOR_BIT)->view, VK_IMAGE_LAYOUT_GENERAL};
     const VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = mine, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info}; vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
     VkRect2D to; const float *way = panel_way(x, y, w, h, wide, tall, &to);
     const VkViewport area = {(float)to.offset.x, (float)to.offset.y, (float)to.extent.width, (float)to.extent.height, 0, 1};
     clear_now((Image *)from); pass_end(); settle(false);
-    const VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view_get(&panel.image.name, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, AS_IS, VK_IMAGE_ASPECT_COLOR_BIT)->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = slot ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    const VkRenderingInfo r = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {panel.image.width, panel.image.height}}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &a};
-    vkCmdBeginRendering(turn->draws, &r); vkCmdBindPipeline(turn->draws, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline); vkCmdSetViewport(turn->draws, 0, 1, &area); vkCmdSetScissor(turn->draws, 0, 1, &to);
+    const VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = onto, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = slot ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    const VkRenderingInfo r = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, whole}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &a};
+    vkCmdBeginRendering(turn->draws, &r); vkCmdBindPipeline(turn->draws, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[over]); vkCmdSetViewport(turn->draws, 0, 1, &area); vkCmdSetScissor(turn->draws, 0, 1, &to);
     vkCmdBindDescriptorSets(turn->draws, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &mine, 0, NULL); vkCmdPushConstants(turn->draws, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, way);
     vkCmdBindIndexBuffer(turn->draws, corners, 0, VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(turn->draws, 3, 1, 0, 0, 0); vkCmdEndRendering(turn->draws);
     unseen = unseen_by_vertices = true; memset(&bound, 0, sizeof bound); changed = ALL;
     settle(true);
+}
+#define PANEL_IMAGE view_get(&panel.image.name, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, AS_IS, VK_IMAGE_ASPECT_COLOR_BIT)->view, panel.image.name.format, (VkExtent2D){panel.image.width, panel.image.height}
+static bool corners_any(void) { return (in_corner[0].pixels || in_corner[1].pixels) && screen != &menu; }
+static void corners_lay(VkImageView onto, VkFormat format, VkExtent2D whole, u32 x, u32 y, u32 wide, u32 tall) {
+    const bool side = panel.p.turn & 1; const float s = fminf((float)(side ? panel.p.height : panel.p.width) / 640, (float)(side ? panel.p.width : panel.p.height) / 480);
+    for (u32 i = 0; i < 2; i++) if (in_corner[i].pixels) {
+        const u32 w = (u32)((float)in_corner[i].width * s + 0.5f), h = (u32)((float)in_corner[i].height * s + 0.5f), off = (u32)(8 * s + 0.5f);
+        if (w + off > wide || h + off > tall) continue;
+        if (in_corner[i].fresh) {
+            u32 *p = (u32 *)(uintptr_t)in_corner[i].pixels;   // light is mixed there, not the values: as dark as if they were
+            if (tv_srgb) for (u32 k = 0; k < in_corner[i].width * in_corner[i].height; k++) p[k] = (p[k] & 0xffffff) | (u32)(255.5f - 255 * powf(1 - (float)(p[k] >> 24) / 255, 2.2f)) << 24;
+            own_picture(&in_corner[i].image, p, in_corner[i].width, in_corner[i].height); in_corner[i].fresh = false; settle(true);
+        }
+        panel_lay(&in_corner[i].image, i + 1, onto, format, whole, i ? x + off : x + wide - w - off, y + tall - h - off, w, h, wide, tall);
+    }
 }
 static bool panel_twice;                       // TEST
 static void panel_copy(u32 buffer, float along) {
@@ -1884,13 +2053,11 @@ static void panel_copy(u32 buffer, float along) {
     if (panel.image.width && (panel.image.width != across || panel.image.height != down || plain != between.on)) { image_destroy(&panel.image); panel.image.width = 0; panel_bars = ~0u; }
     if (!panel.image.width) { panel.image = (Image){.s = screen->s, .width = across, .height = down, .layers = 1, .target = GL_TEXTURE_2D, .internal = tv_srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, .drawn = true}; image_plain = plain = between.on; image_create(&panel.image, 1); image_plain = false; }
     if (along > 0) { between_blend(view_plain(&panel.image.name), 0, 0, wide, tall, along); settle(true); }
-    else if (panel.p.turn) panel_turned(screen, 0, 0, wide, tall, wide, tall); else { image_copy(screen, 0, 0, &panel.image, 0, 0); settle(true); }
-    if (fps.pixels && screen != &menu && fps.width < wide && fps.height < tall) {
-        if (fps.fresh) { own_picture(&fps.image, fps.pixels, fps.width, fps.height); fps.fresh = false; settle(true); }
-        if (panel.p.turn) panel_turned(&fps.image, wide - fps.width, 0, fps.width, fps.height, wide, tall);
-        const VkImageCopy box = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)(wide - fps.width), 0, 0}, {fps.width, fps.height, 1}};
-        if (!panel.p.turn) { vkCmdCopyImage(turn->draws, fps.image.name.image, VK_IMAGE_LAYOUT_GENERAL, panel.image.name.image, VK_IMAGE_LAYOUT_GENERAL, 1, &box); copied(); settle(true); }
-    }
+    else if (panel.p.turn) panel_lay(screen, 0, PANEL_IMAGE, 0, 0, wide, tall, wide, tall); else { image_copy(screen, 0, 0, &panel.image, 0, 0); settle(true); }
+    if (corners_any()) corners_lay(PANEL_IMAGE, 0, 0, wide, tall);
+#ifdef __ANDROID__
+    hardware_copy(buffer, &panel.image); return;
+#endif
     if (panel_bars >> buffer & 1) {
         panel_bars &= ~(1u << buffer);
         vkCmdFillBuffer(turn->draws, panel.buffers[buffer], 0, VK_WHOLE_SIZE, 0);
@@ -1900,11 +2067,19 @@ static void panel_copy(u32 buffer, float along) {
     vkCmdCopyImageToBuffer(turn->draws, panel.image.name.image, VK_IMAGE_LAYOUT_GENERAL, panel.buffers[buffer], 1, &c);
     barrier(turn->draws, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
 }
+static u32 step_refreshes(void) {              // how many a step of the game is, or 0
+#ifdef __ANDROID__
+    const double hertz = panel_rate();
+#else
+    const double hertz = panel.p.hertz;
+#endif
+    const u32 n = (u32)(hertz / 60 + 0.5); return n >= 1 && n <= 2 && fabs(hertz - 60 * n) <= 3 * n ? n : 0;
+}
 static bool between_ready(void) {              // what draws them; the shaders also without a panel, so that tools/shaders.py meets them
     static VkShaderModule f[BETWEENS];
     for (int i = 0; i < BETWEENS; i++) if (!f[i] && !(f[i] = module_make(between_text[i], true, false))) { fprintf(stderr, "panel: no pictures in between without glslangValidator\n"); return false; }
     if (!panel.on) { fprintf(stderr, "panel: pictures in between need the handheld's own screen\n"); return false; }
-    if (panel.p.hertz < 57 || panel.p.hertz > 63) { fprintf(stderr, "panel: no pictures in between, the screen isn't at 60 Hz\n"); return false; }   // a step of the game is a refresh
+    if (!step_refreshes()) { fprintf(stderr, "panel: no pictures in between, the screen isn't at 60 or 120 Hz\n"); return false; }
     if (!between.set) {
         VkDescriptorSetLayoutBinding b[3]; for (u32 i = 0; i < 3; i++) b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         const VkDescriptorSetLayoutCreateInfo sc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = b}; CHECK(vkCreateDescriptorSetLayout(device, &sc, NULL, &between.set));
@@ -1915,7 +2090,7 @@ static bool between_ready(void) {              // what draws them; the shaders a
         u8 *at; between.corners = buffer_make(8, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, SEEN, &at); memcpy(at, (uint16_t[]){0, 1, 2}, 6);
     }
     if (!between.format) between.format = panel.direct[0] && !panel.p.turn ? panel_format : tv_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    for (int i = 0; i < BETWEENS; i++) if (!between.pipelines[i] && !(between.pipelines[i] = flat_make(between.layout, f[i], i == KEEPS ? between.format : i == LIGHT ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM))) return false;
+    for (int i = 0; i < BETWEENS; i++) if (!between.pipelines[i] && !(between.pipelines[i] = flat_make(between.layout, f[i], i == KEEPS ? between.format : i == LIGHT ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM, false))) return false;
     return true;
 }
 // from: what it reads, none if that was said for this picture already.
@@ -1945,9 +2120,12 @@ static void between_image(Image *i, bool plain, GLenum internal, u32 width, u32 
 static void between_end(void) {                // gives everything back, once nothing of it can be on the screen or its way there
     Image *const all[] = {&between.pictures[0], &between.pictures[1], &between.lumas[0], &between.lumas[1], &between.motion, &between.checked};
     for (int i = 0; i < 6; i++) { image_destroy(all[i]); *all[i] = (Image){0}; }
-    for (int i = PANEL_BUFFERS; i < PANEL_ALL; i++) if (between.open[i]) {
-        if (panel.direct[i]) { vkDestroyImageView(device, panel_views[i], NULL); vkDestroyImage(device, panel.direct[i], NULL); vkFreeMemory(device, panel.memory[i][1], NULL); }
-        vkDestroyBuffer(device, panel.buffers[i], NULL); vkFreeMemory(device, panel.memory[i][0], NULL); panel_buffer_close(i);
+    for (int i = PANEL_BUFFERS; i < BOTTOM_FIRST; i++) if (between.open[i]) {
+        if (panel.direct[i]) { vkDestroyImageView(device, panel_views[i], NULL); vkDestroyImageView(device, corner_views[i], NULL); corner_views[i] = VK_NULL_HANDLE; vkDestroyImage(device, panel.direct[i], NULL); vkFreeMemory(device, panel.memory[i][1], NULL); }
+        vkDestroyBuffer(device, panel.buffers[i], NULL); vkFreeMemory(device, panel.memory[i][0], NULL); panel.buffers[i] = VK_NULL_HANDLE; panel.memory[i][0] = VK_NULL_HANDLE; panel_buffer_close(i);
+#ifdef __ANDROID__
+        hardware_close(i); vkFreeMemory(device, panel.memory[i][1], NULL);
+#endif
         between.open[i] = false; panel_unused |= 1u << i; panel_bars |= 1u << i;
     }
     between.on = false;
@@ -1955,7 +2133,7 @@ static void between_end(void) {                // gives everything back, once no
 // A buffer nobody needs any more: the last three pictures' may be drawn to, wait or be up. They are made as they are needed, four at a cap of 30.
 static int between_buffer(void) {
     int none = 0;
-    for (int i = PANEL_BUFFERS; i < PANEL_ALL; i++) { if (!between.open[i]) { if (!none) none = i; } else if (panel.given + 1 - between.used[i] > turns_used + 1) { between.used[i] = panel.given + 1; return i; } }
+    for (int i = PANEL_BUFFERS; i < BOTTOM_FIRST; i++) { if (!between.open[i]) { if (!none) none = i; } else if (panel.given + 1 - between.used[i] > turns_used + 1) { between.used[i] = panel.given + 1; return i; } }
     if (!none) return 0;
     if (!panel_buffer_open(&panel.p, none)) { between.bad = true; return 0; }
     panel_buffer(none, true); if (panel.direct[none]) panel_views[none] = plain_make(panel.direct[none]);
@@ -1986,11 +2164,12 @@ static void between_make(bool shows) {
     between_draw(KEEPS, SEEN_AS(between.pictures[this_one]), ALL_OF(between.pictures[this_one]), whole, 0, 1, &(VkImageView){SEEN_AS(*screen)});
     between_draw(LIGHT, SEEN_AS(between.lumas[this_one]), ALL_OF(between.lumas[this_one]), whole, 0, 1, &(VkImageView){view_plain(&between.pictures[this_one].name)});
     const bool kept = between.kept; between.kept = true;
-    if (!kept || steps < 2 || steps > LONGEST) return;
-    int buffers[LONGEST - 1]; for (u32 k = 0; k < steps - 1; k++) if (!(buffers[k] = between_buffer())) return;
+    const u32 parts = steps * step_refreshes();
+    if (!kept || parts < 2 || parts > LONGEST) return;
+    int buffers[LONGEST - 1]; for (u32 k = 0; k < parts - 1; k++) if (!(buffers[k] = between_buffer())) return;
     between_draw(MOVES, SEEN_AS(between.motion), ALL_OF(between.motion), whole, 0, 2, (VkImageView[]){SEEN_AS(between.lumas[!this_one]), SEEN_AS(between.lumas[this_one])});
     between_draw(CUTS, SEEN_AS(between.checked), ALL_OF(between.checked), whole, 0, 1, &(VkImageView){SEEN_AS(between.motion)});
-    for (u32 k = 0; k < steps - 1; k++) { panel_copy((u32)buffers[k], (float)(k + 1) / (float)steps); between.made[between.makes++] = (uint8_t)buffers[k]; }
+    for (u32 k = 0; k < parts - 1; k++) { panel_copy((u32)buffers[k], (float)(k + 1) / (float)parts); between.made[between.makes++] = (uint8_t)buffers[k]; }
     #undef SEEN_AS
     #undef ALL_OF
 }
@@ -2078,13 +2257,61 @@ static void park_step(void) {
     barrier(turn->draws, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     park.sent = frame;
 }
+// The GamePad's picture for the lower screen, or -1: there is no new one.
+#ifdef __ANDROID__
+#define LOWER_CAN true
+#define LOWER_MADE(i) hardware[i]
+#else
+#define LOWER_CAN panel.direct[0]
+#define LOWER_MADE(i) panel.direct[i]
+#endif
+static u8 *bottom_seen[BOTTOM_BUFFERS];        // TEST: without a screen
+static int bottom_draw(void) {
+    static u32 next; static int ready;         // -1: there's no such screen
+    if (!bottom_every || !bottom_fresh || ready < 0) return -1;
+    bottom_fresh = false;
+    if (!ready) {
+        ready = panel.on ? LOWER_CAN && !panel.p.turn && panel_second() ? 1 : -1 : panel.p.width ? 1 : -1;
+        for (int i = BOTTOM_FIRST; i < PANEL_ALL && ready > 0; i++) {
+            if (!panel.on) { panel.direct[i] = panel_image(-1, 0, ~0u, false); bottom_seen[i - BOTTOM_FIRST] = panel_made; }
+            else if (panel_buffer_open(&panel.p, i)) panel_buffer(i, false);
+            if (!LOWER_MADE(i)) ready = -1;
+        }
+        fprintf(stderr, "lower screen: %s\n", ready > 0 ? "on" : "none"); if (ready < 0) { bottom_every = 0; return -1; }
+    }
+    const u32 buffer = BOTTOM_FIRST + next++ % BOTTOM_BUFFERS, w = panel.p.width, tall = setting_on("STRETCH") ? panel.p.height : w * bottom->height / bottom->width, y = (panel.p.height - tall) / 2;
+    // The menus draw their 16:9 in the middle of a view as tall as the TV's: only that part is shown.
+    const u32 empty = bottom_menu && screen ? bottom->height * (screen->height * 16 - screen->width * 9) / (screen->height * 32) : 0;
+    clear_now(bottom); pass_end(); settle(false);
+#ifdef __ANDROID__                             // by way of a picture of our own, as the upper screen's
+    static Image lower;
+    if (!lower.width) { lower = (Image){.s = bottom->s, .width = w, .height = tall, .layers = 1, .target = GL_TEXTURE_2D, .internal = tv_srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, .drawn = true}; image_create(&lower, 1); }
+    const VkImage to = lower.name.image; const u32 top = 0;
+#else
+    panel_black(buffer);
+    const VkImage to = panel.direct[buffer]; const u32 top = y;
+#endif
+    const VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    const VkImageBlit c = {all, {{0, (int32_t)empty, 0}, {(int32_t)bottom->width, (int32_t)(bottom->height - empty), 1}}, all, {{0, (int32_t)top, 0}, {(int32_t)w, (int32_t)(top + tall), 1}}};
+    vkCmdBlitImage(turn->draws, bottom->name.image, VK_IMAGE_LAYOUT_GENERAL, to, VK_IMAGE_LAYOUT_GENERAL, 1, &c, VK_FILTER_LINEAR); copied();
+#ifdef __ANDROID__
+    (void)y; settle(true); hardware_copy(buffer, &lower);
+#endif
+    barrier(turn->draws, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+    static int every = -1; if (every < 0) every = getenv("BOTTOM_SHOT") ? 40 : 0;   // TEST
+    if (every && !panel.on && next % (u32)every == 0) {
+        vk_finish(); char path[256]; snprintf(path, sizeof path, "%s-%u.ppm", getenv("BOTTOM_SHOT"), next); FILE *f = fopen(path, "wb");
+        if (f) { fprintf(f, "P6 %u %u 255\n", w, panel.p.height); for (u32 k = 0; k < w * panel.p.height; k++) fwrite(bottom_seen[buffer - BOTTOM_FIRST] + 4 * k, 1, 3, f); fclose(f); }
+    }
+    return (int)buffer;
+}
 static void vk_show(int width, int height) {
     (void)width; (void)height;
     if (blocks_due) blocks_back();
     if (pager_on) { pass_end(); park_step(); }
     bool shows = panel.on && screen;
     // Only now has the game said how its numbers are meant: it sets one format as it starts, and soon after another.
-    if (shows && !panel.buffers[0]) for (int i = 0; i < PANEL_BUFFERS; i++) panel_buffer(i, false);
+    if (shows && !panel.buffers[0] && !panel.direct[0]) for (int i = 0; i < PANEL_BUFFERS; i++) panel_buffer(i, false);
     static int like = -1; if (like < 0) like = getenv("PANEL_LIKE") && !panel.on ? atoi(getenv("PANEL_LIKE")) : 0;   // TEST: the copies for the RG DS's screen, to buffers nobody shows
     if (like && screen) {
         if (!panel.buffers[0]) {
@@ -2104,12 +2331,16 @@ static void vk_show(int width, int height) {
         }
     }
     if (shows) panel_copy(panel.given % PANEL_BUFFERS, 0);
+#ifdef __ANDROID__
+    static int fast = -1; if (shows && fast != between.wanted) panel_fast(fast = between.wanted);
+#endif
     if (between.wanted || between.on) between_make(shows);
-    turn_send(); picture++;
+    const int lower = bottom_draw();
+    turn_send(); picture++; picture_fed();
     if (shows || steps_auto) {
         pthread_mutex_lock(&panel.lock);
         panel.of[panel.given % TURNS].turn = turn; panel.of[panel.given % TURNS].end = turn->end; panel.of[panel.given % TURNS].buffer = panel.given % PANEL_BUFFERS; memcpy(panel.of[panel.given % TURNS].lag, lag_now, sizeof lag_now);
-        panel.of[panel.given % TURNS].between = between.on; panel.of[panel.given % TURNS].makes = between.makes; memcpy(panel.of[panel.given % TURNS].made, between.made, sizeof between.made);
+        panel.of[panel.given % TURNS].between = between.on; panel.of[panel.given % TURNS].bottom = lower; panel.of[panel.given % TURNS].makes = between.makes; memcpy(panel.of[panel.given % TURNS].made, between.made, sizeof between.made);
         turn->shown = ++panel.given; pthread_cond_broadcast(&panel.more);
         pthread_mutex_unlock(&panel.lock);
     }
@@ -2118,16 +2349,19 @@ static void vk_show(int width, int height) {
 // The next picture's start waits for the GPU, so it is apart from the end of the last.
 static void vk_begin(void) { if (stepping) step_choose(); turn_begin(); old_free(); }
 static void vk_picture(const u32 *pixels, u32 width, u32 height) {   // stays the screen until the game's next
+    if (screen != &menu) pipelines_keep();
     if (screen) { screen = own_picture(&menu, pixels, width, height); epoch++; }
 }
-static void vk_corner(const u32 *pixels, u32 width, u32 height) { fps.pixels = pixels; fps.width = width; fps.height = height; fps.fresh = true; }
+static void vk_corner(int left, const u32 *pixels, u32 width, u32 height) { in_corner[left].pixels = pixels; in_corner[left].width = width; in_corner[left].height = height; in_corner[left].fresh = true; }
 static void vk_settings(void) {
     const char *how = getenv("DYNRES");
+    bottom_every = getenv("BOTTOM") ? (u32)atoi(getenv("BOTTOM")) : 0;
     lights_every = getenv("LIGHTS_EVERY") ? at_least((u32)atoi(getenv("LIGHTS_EVERY")), 1) : 1;
     shadows = getenv("SHADOWS") ? (u32)atoi(getenv("SHADOWS")) : 2; glow = !getenv("GLOW") || setting_on("GLOW");
     glow_every = getenv("GLOW_EVERY") ? at_least((u32)atoi(getenv("GLOW_EVERY")), 1) : 1;
     between.wanted = setting_on("INTERPOLATE"); reflections_set();
     if (getenv("NOLOAD")) noload = atoi(getenv("NOLOAD"));
+    can_look = noload & 4;
     if (getenv("SPOTS")) spots = atoi(getenv("SPOTS")) != 0;
     far_pixels = getenv("FAR") ? (float)atof(getenv("FAR")) : 0; if (getenv("PIECE")) piece = (u32)atoi(getenv("PIECE"));
     const int cap = getenv("FRAME_CAP") ? atoi(getenv("FRAME_CAP")) : 60; picture_ms = 1001.f / (float)(cap < 30 ? 30 : cap > 60 ? 60 : cap);
@@ -2237,22 +2471,36 @@ static const char *vk_init(u8 *guest, float size) {
     if (!n) { fprintf(stderr, "render: %s has no GPU it knows here\n", path); return NULL; }
     static VkPhysicalDeviceProperties about; vkGetPhysicalDeviceProperties(gpu, &about);
     push_most = about.limits.maxPushConstantsSize / 16;
-    if (about.apiVersion < VK_API_VERSION_1_3 || about.limits.maxDescriptorSetUniformBuffersDynamic < 16) { fprintf(stderr, "render: %s isn't enough\n", about.deviceName); return NULL; }
-    VkQueueFamilyProperties families[16]; u32 family = 0; n = 16; vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
+#ifdef __ANDROID__
+    const float tick = about.limits.timestampComputeAndGraphics ? about.limits.timestampPeriod : 0;
+#endif
+    if (getenv("OLD_VULKAN")) { about.apiVersion = VK_API_VERSION_1_1; push_most = about.limits.maxDescriptorSetUniformBuffersDynamic = 8; }   // TEST: the least a phone's driver has
+    const bool old = about.apiVersion < VK_API_VERSION_1_3; dynamic_most = about.limits.maxDescriptorSetUniformBuffersDynamic < 16 ? about.limits.maxDescriptorSetUniformBuffersDynamic : 16;
+    if (about.apiVersion < VK_API_VERSION_1_1 || dynamic_most < 8) { fprintf(stderr, "render: %s isn't enough\n", about.deviceName); return NULL; }
+    VkQueueFamilyProperties families[16]; n = 16; vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
     while (family < n && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) family++;
     VkPhysicalDeviceFeatures2 have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; vkGetPhysicalDeviceFeatures2(gpu, &have);
     const bool blocks_ok = have.features.textureCompressionBC && !getenv("NO_BLOCKS");
     VkPhysicalDeviceVulkan13Features want13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = 1};
-    VkPhysicalDeviceFeatures2 want = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &want13, {.imageCubeArray = have.features.imageCubeArray, .independentBlend = have.features.independentBlend, .fullDrawIndexUint32 = have.features.fullDrawIndexUint32, .textureCompressionBC = blocks_ok}};
+    VkPhysicalDeviceFeatures2 want = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, old ? NULL : &want13, {.imageCubeArray = have.features.imageCubeArray, .independentBlend = have.features.independentBlend, .fullDrawIndexUint32 = have.features.fullDrawIndexUint32, .depthClamp = have.features.depthClamp, .textureCompressionBC = blocks_ok}};
+    clamps = have.features.depthClamp && !getenv("NO_CLAMP");   // TEST
     cube_arrays = have.features.imageCubeArray && !getenv("NO_CUBES");   // NO_CUBES: TEST
     const float one = 1;
     const VkDeviceQueueCreateInfo qc = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &one};
+#ifdef __ANDROID__
+    const char *const *shared = hardware_wants; hardware_family = family; hardware_get = vkGetDeviceProcAddr;
+#else
     static const char *const shared[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
+#endif
     const VkDeviceCreateInfo dc = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &want, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc, .enabledExtensionCount = getenv("PANEL") ? 2 : 0, .ppEnabledExtensionNames = shared};
     if (vkCreateDevice(gpu, &dc, NULL, &device)) return NULL;
-#define F(f) if (!(vk##f = (PFN_vk##f)vkGetDeviceProcAddr(device, "vk" #f))) { fprintf(stderr, "render: no vk" #f "\n"); return NULL; }
+#define F(f) if (!(vk##f = (PFN_vk##f)vkGetDeviceProcAddr(device, "vk" #f)) && !(old && strstr(#f, "Rendering"))) { fprintf(stderr, "render: no vk" #f "\n"); return NULL; }
     FUNCTIONS(F)
 #undef F
+    if (old && !passes_start(vkGetDeviceProcAddr)) return NULL;
+#ifdef __ANDROID__
+    clocks_open(tick);
+#endif
     set_index_range = (void (*)(VkCommandBuffer, u32, u32))vkGetDeviceProcAddr(device, "vkCmdSetIndexRangePN");
     vkGetDeviceQueue(device, family, 0, &queue);
     vkGetPhysicalDeviceMemoryProperties(gpu, &memories);
@@ -2266,7 +2514,7 @@ static const char *vk_init(u8 *guest, float size) {
     if (getenv("POLY")) poly = (float)atof(getenv("POLY"));
     if (getenv("POLY_ERROR")) poly_error = (float)atof(getenv("POLY_ERROR"));
     have_blocks = have_rgtc = blocks_ok; have_float_filter = true;
-    const VkPipelineCacheCreateInfo cc = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}; CHECK(vkCreatePipelineCache(device, &cc, NULL, &pipeline_cache));
+    pipelines_start();
     if (pager_on) { RING = 6 << 20; STAGING = 4 << 20; }
     if (getenv("TURNS")) turns_used = atoi(getenv("TURNS")) == 3 ? 3 : 2;
     ring.buffer = buffer_make(turns_used * RING, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, SEEN, &ring.memory);
@@ -2278,9 +2526,7 @@ static const char *vk_init(u8 *guest, float size) {
     if (getenv("PANEL") && !panel_start((PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR"))) return NULL;
     pthread_t t; if ((panel.on || steps_auto) && pthread_create(&t, NULL, presenter, NULL)) return NULL;
     for (int i = 0; i < TURNS; i++) {
-        const VkCommandPoolCreateInfo pc = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family}; CHECK(vkCreateCommandPool(device, &pc, NULL, &turns[i].pool));
-        const VkCommandBufferAllocateInfo a = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = turns[i].pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2};
-        VkCommandBuffer two[2]; CHECK(vkAllocateCommandBuffers(device, &a, two)); turns[i].loads = two[0]; turns[i].draws = two[1];
+        turn_pool(&turns[i]);
         const VkFenceCreateInfo fc = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; CHECK(vkCreateFence(device, &fc, NULL, &turns[i].fence));
         const VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = COUNTS}; CHECK(vkCreateQueryPool(device, &qi, NULL, &counts[i].pool));
     }

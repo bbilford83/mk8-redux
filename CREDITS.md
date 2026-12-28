@@ -4,7 +4,8 @@
 
 The graphics driver, the look of the menu, finding
 the screen and the controller, giving the screen back to the handheld's menu,
-the entry in the Ports list, the first start's screens and the kit's window come from
+the entry in the Ports list, the first start's screens, the kit's window and how
+the Android app is packaged come from
 [Pocket Native](https://github.com/whovian64/pocket-native), my 3DS project.
 It's under the MIT license, copyright **fearkov** and **Whovian**, see
 `driver/licenses/pocket-native-MIT.txt`. Pocket Native is built on
@@ -38,7 +39,9 @@ BSD-style. They are next to the program in a build, in
 file goes for it too. `scripts/build-makeshaders.sh` builds it again with
 another version of either. The one for the PC also has
 [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) (Apache-2.0,
-`Apache-2.0.txt`).
+`Apache-2.0.txt`), and so do the ones for Windows and Android, with LLVM's
+libc++ (Apache-2.0 with LLVM exceptions). The one for Windows also has parts of
+[mingw-w64](https://www.mingw-w64.org). Their licenses come with them.
 
 ## Libraries
 

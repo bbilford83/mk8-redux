@@ -4,7 +4,6 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -21,17 +20,32 @@ const DISTANCES: &str = "data/objflow.byaml";
 /// So much is written before it's made sure to be on the card and gets its names.
 const BATCH: u64 = 128 << 20;
 
-extern "C" {
-    fn statvfs(path: *const std::ffi::c_char, to: *mut u64) -> i32;
-    fn sync();
-}
-
 /// Bytes free for us on the file system of `folder`, and how large its blocks are.
+#[cfg(unix)]
 fn room(folder: &Path) -> Result<(u64, u64), String> {
     let path = std::ffi::CString::new(folder.to_str().ok_or("a strange folder name")?).map_err(|e| e.to_string())?;
+    extern "C" { fn statvfs(path: *const std::ffi::c_char, to: *mut u64) -> i32; }
     let mut s = [0u64; 32];                   // 64-bit Linux: block, fragment, blocks, free, free for us, ..
     if unsafe { statvfs(path.as_ptr(), s.as_mut_ptr()) } != 0 { return Err(format!("{}: {}", folder.display(), std::io::Error::last_os_error())); }
     Ok((s[1] * s[4], s[1].max(1)))
+}
+#[cfg(windows)]
+fn room(folder: &Path) -> Result<(u64, u64), String> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" { fn GetDiskFreeSpaceExW(path: *const u16, free: *mut u64, all: *mut u64, all_free: *mut u64) -> i32; }
+    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut all, mut all_free) = (0, 0, 0);
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut all, &mut all_free) } == 0 { return Err(format!("{}: {}", folder.display(), std::io::Error::last_os_error())); }
+    Ok((free, 4096))
+}
+
+/// Everything written so far is on the card after it. A PC's kit does without: only a card is pulled out.
+fn settled() {
+    #[cfg(unix)]
+    {
+        extern "C" { fn sync(); }
+        unsafe { sync() };
+    }
 }
 
 fn sha(d: &[u8]) -> String {
@@ -82,7 +96,7 @@ fn choose<T>(game: &str, versions: Vec<T>, mut read: impl FnMut(&T) -> Result<Ve
 struct Waiting { files: Vec<(PathBuf, PathBuf)>, bytes: u64, done: u64, said: u64 }
 impl Waiting {
     fn settle(&mut self) -> Result<(), String> {
-        unsafe { sync() };
+        settled();
         for (part, to) in self.files.drain(..) { fs::rename(&part, &to).map_err(|e| format!("{}: {e}", to.display()))?; }
         self.bytes = 0;
         Ok(())
@@ -138,7 +152,7 @@ pub fn all(game: &str, out: &Path, only: Option<&str>) -> Result<(), String> {
         (From::Folder, Some((i, _))) => {
             let try_it = out.join("link.part");
             let _ = fs::remove_file(&try_it);
-            let works = fs::metadata(&i.file).is_ok_and(|a| fs::metadata(out).is_ok_and(|b| a.dev() == b.dev())) && link(&i.file, &try_it);
+            let works = link(&i.file, &try_it);
             let _ = fs::remove_file(&try_it);
             works
         }
@@ -207,7 +221,7 @@ pub fn all(game: &str, out: &Path, only: Option<&str>) -> Result<(), String> {
     results.into_iter().collect::<Result<(), String>>()?;
 
     if let Some(only) = only { println!("only the files with {only:?}: no image.bin"); return Ok(()); }
-    unsafe { sync() };                         // so that image.bin isn't on the card before the rest
+    settled();                                 // so that image.bin isn't on the card before the rest
     whole(&out.join("image.bin"), |f| f.write_all(&image).map_err(|e| e.to_string()))?;
     println!("all there");
     Ok(())

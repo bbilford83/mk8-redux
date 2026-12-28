@@ -7,6 +7,9 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <time.h>
+#ifndef SOUND_LIBRARY
+#define SOUND_LIBRARY "libasound.so.2"
+#endif
 
 enum { VOICES = 96, FRAME = 96, RATE = 32000, CHANNELS = 6 };
 enum { V_INDEX = 0, V_STATE = 4, V_PRIORITY = 0x1c, V_CALLBACK = 0x20, V_USER = 0x24, V_OFFSETS = 0x34, V_CALLBACK_EX = 0x48, V_SIZE = 0x58 };
@@ -117,7 +120,7 @@ static pthread_cond_t ring_filled = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t ring_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *speaker(void *unused) {
     (void)unused;
-    void *l = dlopen("libasound.so.2", RTLD_NOW), *pcm = NULL;
+    void *l = dlopen(SOUND_LIBRARY, RTLD_NOW), *pcm = NULL;
     int (*open_)(void **, const char *, int, int) = l ? (int (*)(void **, const char *, int, int))dlsym(l, "snd_pcm_open") : NULL;
     int (*params)(void *, int, int, unsigned, unsigned, int, unsigned) = l ? (int (*)(void *, int, int, unsigned, unsigned, int, unsigned))dlsym(l, "snd_pcm_set_params") : NULL;
     long (*writei)(void *, const void *, unsigned long) = l ? (long (*)(void *, const void *, unsigned long))dlsym(l, "snd_pcm_writei") : NULL;

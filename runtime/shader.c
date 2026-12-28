@@ -581,11 +581,11 @@ bool shader_translate(const void *code, u32 bytes, const u32 *regs, bool pixel, 
     }
     add(&o, "bool a0=true");
     for (int i = 1; i <= t.max_depth; i++) add(&o, ",a%d=true", i);
+    u32 sum = 0; for (u32 i = 0; i < bytes / 4; i++) sum = sum * 31 + be((const u32 *)code + i);
     add(&o, ";\n%s", t.body.s);
     // The first pass of the bloom. On Mali now and then a pixel of the scene has
     // a red that is no number; the blurs after this made that a rectangle without
     // red, 440 of 640 pixels wide. False for infinity and NaN: those become 0.
-    u32 sum = 0; for (u32 i = 0; i < bytes / 4; i++) sum = sum * 31 + be((const u32 *)code + i);
     if (pixel && sum == BLOOM_FIRST) add(&o, "o0=vec4(o0.x<6e4?o0.x:0.0,o0.y<6e4?o0.y:0.0,o0.z<6e4?o0.z:0.0,o0.w);\n");
     // The console's rows run down and its depth from 0 to 1 unless told otherwise.
     if (!pixel) add(&o, "gl_Position.y=-gl_Position.y;\ngl_Position.z=gl_Position.z*K.depth.x-gl_Position.w*K.depth.y;\n"
